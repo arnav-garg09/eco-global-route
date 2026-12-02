@@ -24,21 +24,6 @@ MODE_NAMES = {
     "foot-walking": "Walking"
 }
 
-FALLBACK_CITIES = [
-    ("New Delhi, Delhi, India", [77.2090, 28.6139]),
-    ("Ghaziabad, Uttar Pradesh, India", [77.4538, 28.6692]),
-    ("Haridwar, Uttarakhand, India", [78.1642, 29.9457]),
-    ("Dehradun, Uttarakhand, India", [78.0322, 30.3165]),
-    ("Rishikesh, Uttarakhand, India", [78.2676, 30.0869]),
-    ("Noida, Uttar Pradesh, India", [77.3910, 28.5355]),
-    ("Gurugram, Haryana, India", [77.0266, 28.4595]),
-    ("Jaipur, Rajasthan, India", [75.7873, 26.9124]),
-    ("Mumbai, Maharashtra, India", [72.8777, 19.0760]),
-    ("Bengaluru, Karnataka, India", [77.5946, 12.9716]),
-    ("Kolkata, West Bengal, India", [88.3639, 22.5726]),
-    ("Chennai, Tamil Nadu, India", [80.2707, 13.0827]),
-]
-
 
 @app.route("/")
 def home():
@@ -51,7 +36,7 @@ def history_page():
 
 
 # ============================================================
-# SEARCH PLACES (PHOTON -> ORS GEOCODE -> LOCAL FALLBACK)
+# SEARCH PLACES (PHOTON WITH NOMINATIM FALLBACK)
 # ============================================================
 
 @app.route("/api/search", methods=["GET"])
@@ -68,7 +53,7 @@ def search_place():
             "https://photon.komoot.io/api/",
             params={"q": text, "limit": 6, "lang": "en"},
             headers=headers,
-            timeout=8,
+            timeout=10,
         )
         if resp.status_code == 200:
             results = []
@@ -90,89 +75,33 @@ def search_place():
                 if label not in seen:
                     seen.add(label)
                     results.append({"name": label, "coordinates": [float(coords[0]), float(coords[1])]})
-            if results:
-                return jsonify(results[:5])
-        else:
-            print("PHOTON NON-200:", resp.status_code)
+            return jsonify(results[:5])
+        print("PHOTON NON-200:", resp.status_code, resp.text[:200])
     except Exception as exc:
         print("PHOTON EXCEPTION:", repr(exc))
 
-    # 2. Try OpenRouteService Geocoding API if ORS_API_KEY is configured
-    if ORS_API_KEY:
-        try:
-            ors_resp = requests.get(
-                "https://api.openrouteservice.org/geocode/search",
-                params={"api_key": ORS_API_KEY, "text": text, "size": 5},
-                headers=headers,
-                timeout=10,
-            )
-            if ors_resp.status_code == 200:
-                ors_results = []
-                for feat in ors_resp.json().get("features", []):
-                    coords = (feat.get("geometry") or {}).get("coordinates")
-                    label = (feat.get("properties") or {}).get("label")
-                    if coords and len(coords) >= 2 and label:
-                        ors_results.append({"name": label, "coordinates": [float(coords[0]), float(coords[1])]})
-                if ors_results:
-                    return jsonify(ors_results)
-            else:
-                print("ORS GEOCODE NON-200:", ors_resp.status_code, ors_resp.text[:200])
-        except Exception as exc:
-            print("ORS GEOCODE EXCEPTION:", repr(exc))
-
-    # 3. Fallback to built-in major cities if external search is blocked/busy
-    q_lower = text.lower()
-    matched_local = [
-        {"name": label, "coordinates": coords}
-        for label, coords in FALLBACK_CITIES
-        if q_lower in label.lower()
-    ]
-    if matched_local:
-        return jsonify(matched_local[:5])
+    # 2. Fallback to OpenStreetMap Nominatim
+    try:
+        nom_resp = requests.get(
+            "https://nominatim.openstreetmap.org/search",
+            params={"q": text, "format": "json", "limit": 5, "accept-language": "en"},
+            headers=headers,
+            timeout=12,
+        )
+        if nom_resp.status_code == 200:
+            nom_results = []
+            for item in nom_resp.json():
+                lat = item.get("lat")
+                lon = item.get("lon")
+                display = item.get("display_name")
+                if lat is not None and lon is not None and display:
+                    nom_results.append({"name": display, "coordinates": [float(lon), float(lat)]})
+            return jsonify(nom_results)
+        print("NOMINATIM NON-200:", nom_resp.status_code, nom_resp.text[:200])
+    except Exception as exc:
+        print("NOMINATIM FALLBACK EXCEPTION:", repr(exc))
 
     return jsonify({"error": "Place search is busy. Please try again later."}), 502
-
-
-# ============================================================
-# REVERSE GEOCODE LIVE LOCATION (PHOTON -> LOCAL FALLBACK)
-# ============================================================
-
-@app.route("/api/reverse-geocode", methods=["GET"])
-def reverse_geocode():
-    try:
-        lat = float(request.args.get("lat"))
-        lon = float(request.args.get("lon"))
-    except (TypeError, ValueError):
-        return jsonify({"error": "Valid lat and lon are required."}), 400
-
-    url = "https://photon.komoot.io/reverse"
-    params = {"lat": lat, "lon": lon, "limit": 1, "lang": "en"}
-    headers = {"User-Agent": "EcoGlobalRoute/1.0 (https://eco-global-routes.onrender.com/)"}
-
-    try:
-        resp = requests.get(url, params=params, headers=headers, timeout=10)
-        if resp.status_code == 200:
-            features = resp.json().get("features", [])
-            if features:
-                props = features[0].get("properties", {})
-                name = (
-                    props.get("name")
-                    or props.get("street")
-                    or props.get("district")
-                    or props.get("city")
-                    or "Current Location"
-                )
-                extra = ", ".join(p for p in [
-                    props.get("city") if props.get("city") != name else None,
-                    props.get("state"),
-                    props.get("country")
-                ] if p)
-                label = f"{name}, {extra}" if extra else name
-                return jsonify({"name": label, "coordinates": [lon, lat]})
-    except Exception as e:
-        print("REVERSE GEOCODE ERROR:", repr(e))
-
-    return jsonify({"name": f"{lat:.4f}, {lon:.4f}", "coordinates": [lon, lat]})
 
 
 # ============================================================
@@ -224,15 +153,9 @@ def destination_info():
                     break
 
         if not search_results:
-            return jsonify({
-                "found": True,
-                "title": short_place,
-                "description": f"{raw_place} is a travel destination selected in Eco Global Route. Detailed encyclopedia summary is temporarily unavailable.",
-                "image": None,
-                "url": None,
-            })
+            return jsonify({"found": False, "message": "No information found for this destination."})
 
-        best_title = search_results[0]["title"]
+        best_title = None
         best_score = -999
         for item in search_results:
             title_c = item.get("title", "")
@@ -249,38 +172,43 @@ def destination_info():
                 best_score = score
                 best_title = title_c
 
+        chosen_title = best_title or search_results[0]["title"]
+
         summary_url = (
             "https://en.wikipedia.org/api/rest_v1/page/summary/"
-            + requests.utils.quote(best_title.replace(" ", "_"))
+            + requests.utils.quote(chosen_title.replace(" ", "_"))
         )
         summary_response = requests.get(summary_url, headers=headers, timeout=12)
         if summary_response.status_code != 200:
-            return jsonify({
-                "found": True,
-                "title": best_title,
-                "description": f"{raw_place} is your selected destination.",
-                "image": None,
-                "url": None,
-            })
+            return jsonify({"found": False, "message": "Destination information is unavailable."})
 
         data = summary_response.json()
+
+        if data.get("type") == "disambiguation" or any(tag in (data.get("title") or "").lower() for tag in non_place_tags):
+            for item in search_results:
+                alt_title = item.get("title", "")
+                if alt_title and alt_title != chosen_title and not any(tag in alt_title.lower() for tag in non_place_tags):
+                    alt_url = (
+                        "https://en.wikipedia.org/api/rest_v1/page/summary/"
+                        + requests.utils.quote(alt_title.replace(" ", "_"))
+                    )
+                    alt_resp = requests.get(alt_url, headers=headers, timeout=12)
+                    if alt_resp.status_code == 200 and alt_resp.json().get("type") != "disambiguation":
+                        data = alt_resp.json()
+                        chosen_title = data.get("title", alt_title)
+                        break
+
         return jsonify({
             "found": True,
-            "title": data.get("title", best_title),
+            "title": data.get("title", chosen_title),
             "description": data.get("extract", "No description available."),
             "image": data["thumbnail"].get("source") if data.get("thumbnail") else None,
             "url": (data.get("content_urls") or {}).get("desktop", {}).get("page"),
         })
 
     except Exception as exc:
-        print("DESTINATION ERROR ON RENDER:", repr(exc))
-        return jsonify({
-            "found": True,
-            "title": short_place,
-            "description": f"{raw_place} is your selected destination.",
-            "image": None,
-            "url": None,
-        })
+        print("DESTINATION ERROR:", repr(exc))
+        return jsonify({"found": False, "message": "Could not load destination information."})
 
 
 # ============================================================
@@ -292,19 +220,20 @@ def get_route_data(mode, start_coords, end_coords):
         return None
 
     endpoints = [
-        f"https://api.openrouteservice.org/v2/directions/{mode}/geojson",
         f"https://api.heigit.org/openrouteservice/v2/directions/{mode}/geojson",
+        f"https://api.openrouteservice.org/v2/directions/{mode}/geojson",
     ]
     headers = {
         "Authorization": ORS_API_KEY,
         "Content-Type": "application/json",
-        "Accept": "application/json, application/geo+json",
+        "Accept": "application/json, application/geo+json"
     }
     body = {"coordinates": [start_coords, end_coords]}
 
     for url in endpoints:
         try:
-            response = requests.post(url, json=body, headers=headers, timeout=20)
+            response = requests.post(url, json=body, headers=headers, timeout=30)
+
             if response.status_code != 200:
                 print("ROUTE ERROR:", url, mode, response.status_code, response.text[:200])
                 continue
@@ -333,7 +262,7 @@ def get_route_data(mode, start_coords, end_coords):
                 "distance_km": round(distance_km, 2),
                 "duration_mins": round(duration_mins, 1),
                 "co2_g": round(co2_g, 1),
-                "geometry": feature.get("geometry", {}),
+                "geometry": feature.get("geometry", {})
             }
 
         except requests.exceptions.Timeout:
@@ -590,10 +519,6 @@ header p { margin: 8px 0 0; }
 .panel { background: white; padding: 20px; border-radius: 15px; box-shadow: 0 4px 15px rgba(0,0,0,0.08); margin-bottom: 20px; }
 .search-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 15px; }
 .search-box { position: relative; }
-.start-label-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 7px; gap: 8px; }
-.start-label-row label { margin: 0; }
-.loc-btn { padding: 4px 10px; font-size: 12px; background: #e6f4ea; color: #176b35; border-radius: 6px; }
-.loc-btn:hover { background: #d4ecdc; }
 label { display: block; font-weight: bold; margin-bottom: 7px; }
 input { width: 100%; padding: 13px; border: 2px solid #d7e5da; border-radius: 9px; font-size: 16px; }
 .search-results { position: absolute; top: 76px; left: 0; width: 100%; background: white; z-index: 3000; box-shadow: 0 5px 15px rgba(0,0,0,0.15); border-radius: 8px; overflow: hidden; }
@@ -660,10 +585,7 @@ button { border: none; border-radius: 9px; padding: 13px 20px; font-size: 16px; 
 <div class="panel">
 <div class="search-grid">
 <div class="search-box">
-<div class="start-label-row">
 <label for="startInput">Starting Point</label>
-<button type="button" class="loc-btn" onclick="useCurrentLocation(true)">📍 Use My Location</button>
-</div>
 <input id="startInput" placeholder="Search starting location..." autocomplete="off">
 <div id="startResults" class="search-results"></div>
 </div>
@@ -823,19 +745,30 @@ async function searchPlace(input, resultsBox, type) {
     }
     try {
         const response = await fetch("/api/search?text=" + encodeURIComponent(text));
-        const results = await response.json();
+        const rawText = await response.text();
+        let results;
+        try {
+            results = JSON.parse(rawText);
+        } catch (parseErr) {
+            resultsBox.innerHTML = "";
+            const message = document.createElement("div");
+            message.className = "result";
+            message.textContent = "Place search is busy. Please try again later.";
+            resultsBox.appendChild(message);
+            return;
+        }
         resultsBox.innerHTML = "";
         if (!response.ok) {
             const message = document.createElement("div");
             message.className = "result";
-            message.textContent = results.error || "Place search is busy. Please try again later.";
+            message.textContent = (results && results.error) || "Place search is busy. Please try again later.";
             resultsBox.appendChild(message);
             return;
         }
         if (!Array.isArray(results) || results.length === 0) {
             const message = document.createElement("div");
             message.className = "result";
-            message.textContent = "Place search is busy. Please try again later.";
+            message.textContent = "No places found. Try a more specific search.";
             resultsBox.appendChild(message);
             return;
         }
@@ -863,58 +796,7 @@ async function searchPlace(input, resultsBox, type) {
         });
     } catch(error) {
         console.log(error);
-        resultsBox.innerHTML = "";
-        const message = document.createElement("div");
-        message.className = "result";
-        message.textContent = "Place search is busy. Please try again later.";
-        resultsBox.appendChild(message);
     }
-}
-
-async function useCurrentLocation(showAlerts = false) {
-    if (!navigator.geolocation) {
-        if (showAlerts) showStatus("Geolocation is not supported by your browser.");
-        return;
-    }
-
-    if (showAlerts) showStatus("Requesting your current location...");
-
-    navigator.geolocation.getCurrentPosition(
-        async (position) => {
-            const lat = position.coords.latitude;
-            const lon = position.coords.longitude;
-            const coords = [lon, lat];
-
-            startCoords = coords;
-            if (startMarker) map.removeLayer(startMarker);
-            startMarker = L.marker([lat, lon]).addTo(map).bindPopup("Starting Point (Current Location)");
-            map.setView([lat, lon], 12);
-
-            document.getElementById("startInput").value = `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
-
-            try {
-                const res = await fetch(`/api/reverse-geocode?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`);
-                const data = await res.json();
-                if (res.ok && data.name) {
-                    document.getElementById("startInput").value = data.name;
-                }
-            } catch (err) {
-                console.log(err);
-            }
-
-            if (showAlerts) showStatus("Starting point set to your current location!");
-        },
-        (error) => {
-            if (showAlerts) {
-                if (error.code === error.PERMISSION_DENIED) {
-                    showStatus("Location permission was denied. You can still type your starting point manually.");
-                } else {
-                    showStatus("Could not fetch your current location.");
-                }
-            }
-        },
-        { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
-    );
 }
 
 let startTimer;
@@ -989,7 +871,6 @@ async function calculateRoutes() {
         } catch (parseErr) {
             throw new Error(`Server returned an unexpected response (HTTP ${response.status}). Please try again.`);
         }
-
         if (!response.ok) {
             throw new Error(data.error || "Route calculation failed.");
         }
@@ -1241,7 +1122,6 @@ async function sendChatMessage() {
 chatSend.addEventListener("click", sendChatMessage);
 chatInput.addEventListener("keydown", event => { if (event.key === "Enter") sendChatMessage(); });
 updateNavHistoryBadge();
-useCurrentLocation(false);
 </script>
 </body>
 </html>
