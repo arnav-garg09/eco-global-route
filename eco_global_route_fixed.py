@@ -429,7 +429,7 @@ def chat_with_gemini():
 
 
 # ============================================================
-# WEBSITE
+# WEBSITE - MAIN PLANNER PAGE
 # ============================================================
 
 HTML_PAGE = """
@@ -444,7 +444,7 @@ HTML_PAGE = """
 <style>
 *, *::before, *::after { box-sizing: border-box; }
 body { margin: 0; font-family: Arial, sans-serif; background: #eef7f0; color: #17351f; }
-header { background: #176b35; color: white; text-align: center; padding: 25px; }
+header { background: #176b35; color: white; text-align: center; padding: 22px 20px 18px; }
 header h1 { margin: 0; font-size: 32px; }
 header p { margin: 8px 0 0; }
 .nav-bar { display: flex; justify-content: center; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
@@ -514,7 +514,7 @@ button { border: none; border-radius: 9px; padding: 13px 20px; font-size: 16px; 
 <p>Carbon Detector & Eco-Friendly Route Planner</p>
 <nav class="nav-bar">
 <a href="/" class="nav-link active">🗺️ Route Planner</a>
-<a href="/history" class="nav-link">📜 History (<span id="historyCount">0</span>)</a>
+<a href="/history" class="nav-link">📜 Trip History & Carbon Audit (<span id="navHistoryCount">0</span>)</a>
 </nav>
 </header>
 <div class="container">
@@ -605,38 +605,54 @@ button { border: none; border-radius: 9px; padding: 13px 20px; font-size: 16px; 
     <div class="chat-note">AI responses can be inaccurate. Verify important travel information independently.</div>
 </section>
 <script>
-const HISTORY_KEY = "eco_trip_history_v1";
+const HISTORY_STORAGE_KEY = "eco_trip_history_v1";
 
-function loadHistory() {
+function getTripHistory() {
     try {
-        const raw = localStorage.getItem(HISTORY_KEY);
-        const list = raw ? JSON.parse(raw) : [];
-        return Array.isArray(list) ? list : [];
+        const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
     } catch (e) {
         return [];
     }
 }
 
-function updateHistoryCount() {
-    const el = document.getElementById("historyCount");
-    if (el) el.textContent = loadHistory().length;
+function updateNavHistoryBadge() {
+    const badge = document.getElementById("navHistoryCount");
+    if (badge) badge.textContent = getTripHistory().length;
 }
 
 function saveTripToHistory(routes) {
-    const primary = routes.find(r => r.mode === "driving-car") || routes[0];
+    const startName = document.getElementById("startInput").value.trim() || "Selected Start";
+    const endName = document.getElementById("endInput").value.trim() || "Selected Destination";
+    const carRoute = routes.find(r => r.mode === "driving-car") || routes[0];
+    const bikeRoute = routes.find(r => r.mode === "cycling-regular");
+    const walkRoute = routes.find(r => r.mode === "foot-walking");
+
+    const petrolRate = parseFloat(document.getElementById("petrolRate").value) || 102.12;
+    const homeEvRate = parseFloat(document.getElementById("homeEvRate").value) || 7.0;
+    const publicEvRate = parseFloat(document.getElementById("publicEvRate").value) || 20.0;
+
     const entry = {
+        id: Date.now(),
         timestamp: new Date().toISOString(),
-        startName: document.getElementById("startInput").value.trim() || "Start",
-        endName: document.getElementById("endInput").value.trim() || "Destination",
-        distanceKm: primary.distance_km,
-        durationMins: primary.duration_mins,
-        co2Grams: primary.co2_g
+        startName,
+        endName,
+        distanceKm: carRoute.distance_km,
+        durationMins: carRoute.duration_mins,
+        carCo2Grams: carRoute.co2_g,
+        bikeDurationMins: bikeRoute ? bikeRoute.duration_mins : null,
+        walkDurationMins: walkRoute ? walkRoute.duration_mins : null,
+        petrolPriceThatDay: petrolRate,
+        homeEvRateThatDay: homeEvRate,
+        publicEvRateThatDay: publicEvRate
     };
-    const trips = loadHistory();
-    trips.unshift(entry);
-    if (trips.length > 50) trips.length = 50;
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(trips));
-    updateHistoryCount();
+
+    const existing = getTripHistory();
+    existing.unshift(entry);
+    if (existing.length > 50) existing.length = 50;
+    localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(existing));
+    updateNavHistoryBadge();
 }
 
 const map = L.map("map").setView([28.6139, 77.2090], 5);
@@ -796,7 +812,7 @@ async function calculateRoutes() {
         if (bounds.isValid()) {
             map.fitBounds(bounds, { padding: [30, 30] });
         }
-        showStatus("Routes calculated successfully!");
+        showStatus("Routes calculated and saved to Trip History!");
     } catch(error) {
         showStatus(error.message);
     }
@@ -1013,7 +1029,7 @@ async function sendChatMessage() {
 }
 chatSend.addEventListener("click", sendChatMessage);
 chatInput.addEventListener("keydown", event => { if (event.key === "Enter") sendChatMessage(); });
-updateHistoryCount();
+updateNavHistoryBadge();
 </script>
 </body>
 </html>
@@ -1021,7 +1037,7 @@ updateHistoryCount();
 
 
 # ============================================================
-# WEBSITE - HISTORY PAGE (/history)
+# WEBSITE - TRIP HISTORY & CARBON AUDIT PAGE (/history)
 # ============================================================
 
 HISTORY_HTML_PAGE = """
@@ -1030,69 +1046,95 @@ HISTORY_HTML_PAGE = """
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>History - Eco Global Route</title>
+<title>Trip History & Carbon Audit - Eco Global Route</title>
 <style>
 *, *::before, *::after { box-sizing: border-box; }
 body { margin: 0; font-family: Arial, sans-serif; background: #eef7f0; color: #17351f; }
-header { background: #176b35; color: white; text-align: center; padding: 25px; }
+header { background: #176b35; color: white; text-align: center; padding: 22px 20px 18px; }
 header h1 { margin: 0; font-size: 32px; }
 header p { margin: 8px 0 0; }
 .nav-bar { display: flex; justify-content: center; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
 .nav-link { text-decoration: none; color: white; background: rgba(255,255,255,0.16); padding: 8px 16px; border-radius: 999px; font-weight: bold; font-size: 14px; }
 .nav-link:hover { background: rgba(255,255,255,0.28); }
 .nav-link.active { background: white; color: #176b35; }
-.container { max-width: 1000px; margin: auto; padding: 20px; }
-.panel { background: white; padding: 20px; border-radius: 15px; box-shadow: 0 4px 15px rgba(0,0,0,0.08); margin-bottom: 20px; }
-.history-item { border: 1px solid #dcebe0; border-radius: 10px; padding: 14px; margin-bottom: 12px; background: #fbfdfb; }
+.container { max-width: 1150px; margin: auto; padding: 20px; }
+.panel { background: white; padding: 22px; border-radius: 15px; box-shadow: 0 4px 15px rgba(0,0,0,0.08); margin-bottom: 20px; }
+.stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 15px; margin-bottom: 20px; }
+.stat-card { background: white; padding: 18px; border-radius: 14px; box-shadow: 0 4px 15px rgba(0,0,0,0.07); border-top: 5px solid #176b35; }
+.stat-card .label { font-size: 13px; color: #4b6352; font-weight: bold; text-transform: uppercase; }
+.stat-card .val { font-size: 26px; font-weight: bold; margin-top: 6px; color: #17351f; }
+.toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
+.rate-compare-box { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; background: #f2faf4; padding: 10px 14px; border-radius: 10px; border: 1px solid #cde4d3; }
+.rate-compare-box input { width: 95px; padding: 7px 10px; border: 2px solid #c6dfd0; border-radius: 8px; font-size: 14px; font-weight: bold; }
 button { border: none; border-radius: 9px; padding: 10px 16px; font-size: 14px; font-weight: bold; cursor: pointer; }
+.btn-green { background: #176b35; color: white; }
+.btn-outline { background: #e2e9e4; color: #17351f; }
 .btn-danger { background: #fee2e2; color: #991b1b; }
+.spotlight { border-left: 6px solid #0b7a32; background: linear-gradient(180deg, #ffffff 0%, #f4fbf6 100%); }
+.route-title { font-size: 22px; font-weight: bold; color: #176b35; margin: 4px 0 8px; }
+.meta-pills { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
+.pill { background: #e6f4ea; color: #14532d; padding: 7px 12px; border-radius: 999px; font-size: 13px; font-weight: bold; }
+.audit-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 14px; }
+.audit-box { background: white; border: 1px solid #d8eadc; border-radius: 12px; padding: 15px; }
+.audit-box h3 { margin: 0 0 10px; font-size: 16px; color: #176b35; }
+.action-item { padding: 10px; border-radius: 8px; background: #f7fcf8; border-left: 4px solid #2d9b52; margin-bottom: 8px; font-size: 14px; line-height: 1.45; }
+.action-item.best-choice { background: #effff2; border-left-color: #0b7a32; }
+.history-card { border: 1px solid #dcebe0; border-radius: 12px; padding: 16px; margin-bottom: 12px; background: #fbfdfb; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+.history-card.selected { border: 2px solid #176b35; background: #f1faf3; }
+.empty-state { text-align: center; padding: 45px 20px; }
+@media(max-width:750px) {
+    .audit-grid { grid-template-columns: 1fr; }
+}
 </style>
 </head>
 <body>
 <header>
 <h1>🌱 Eco Global Route</h1>
-<p>Trip History</p>
+<p>Trip History & Personal Carbon Audit</p>
 <nav class="nav-bar">
 <a href="/" class="nav-link">🗺️ Route Planner</a>
-<a href="/history" class="nav-link active">📜 History</a>
+<a href="/history" class="nav-link active">📜 Trip History & Carbon Audit</a>
 </nav>
 </header>
-<div class="container">
-<div class="panel">
-<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
-<h2 style="margin:0;">Saved Trips</h2>
-<button type="button" class="btn-danger" onclick="clearHistory()">Clear History</button>
-</div>
-<div id="historyList"></div>
-</div>
-</div>
-<script>
-const HISTORY_KEY = "eco_trip_history_v1";
 
-function loadHistory() {
+<div class="container">
+<div class="toolbar panel">
+<div class="rate-compare-box">
+<label for="todayPetrolInput"><strong>Today's Petrol Price (₹/L):</strong></label>
+<input id="todayPetrolInput" type="number" step="0.01" min="0" value="102.12">
+<button type="button" class="btn-green" onclick="renderHistoryPage()">Compare vs. Today</button>
+</div>
+<div style="display:flex; gap:8px; flex-wrap:wrap;">
+<button type="button" class="btn-outline" onclick="exportHistoryCSV()">⬇️ Export CSV Report</button>
+<button type="button" class="btn-danger" onclick="clearTripHistory()">🗑️ Clear History</button>
+</div>
+</div>
+
+<div id="summaryStats" class="stats-grid"></div>
+<div id="lastTripSpotlight"></div>
+<div id="allTripsSection"></div>
+</div>
+
+<script>
+const HISTORY_STORAGE_KEY = "eco_trip_history_v1";
+let selectedTripIndex = 0;
+
+function getTripHistory() {
     try {
-        const raw = localStorage.getItem(HISTORY_KEY);
-        const list = raw ? JSON.parse(raw) : [];
-        return Array.isArray(list) ? list : [];
+        const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
     } catch (e) {
         return [];
     }
 }
 
-function renderHistory() {
-    const box = document.getElementById("historyList");
-    const trips = loadHistory();
-    if (!trips.length) {
-        box.innerHTML = "<p>No trips saved yet. Calculate a route on the Route Planner page to record it here.</p>";
-        return;
-    }
-    box.innerHTML = trips.map(t => `
-        <div class="history-item">
-            <strong>${t.startName} → ${t.endName}</strong><br>
-            <small>${new Date(t.timestamp).toLocaleString()}</small>
-            <p style="margin:8px 0 0;">Distance: <strong>${t.distanceKm} km</strong> • Time: <strong>${formatTime(t.durationMins)}</strong> • CO₂: <strong>${formatCO2(t.co2Grams)}</strong></p>
-        </div>
-    `).join("");
+function formatTime(minutes) {
+    if (minutes === null || minutes === undefined) return "N/A";
+    if (minutes < 60) return Math.round(minutes) + " min";
+    const hours = Math.floor(minutes / 60);
+    const mins = Math.round(minutes % 60);
+    return hours + " hr " + mins + " min";
 }
 
 function formatCO2(grams) {
@@ -1100,19 +1142,259 @@ function formatCO2(grams) {
     return (grams / 1000).toFixed(2) + " kg CO₂";
 }
 
-function formatTime(minutes) {
-    if (minutes < 60) return Math.round(minutes) + " min";
-    const hours = Math.floor(minutes / 60);
-    const mins = Math.round(minutes % 60);
-    return hours + " hr " + mins + " min";
+function formatDate(isoString) {
+    try {
+        const d = new Date(isoString);
+        return d.toLocaleString(undefined, {
+            year: "numeric", month: "short", day: "numeric",
+            hour: "2-digit", minute: "2-digit"
+        });
+    } catch (e) {
+        return isoString;
+    }
 }
 
-function clearHistory() {
-    localStorage.removeItem(HISTORY_KEY);
-    renderHistory();
+function computeTripAudit(trip, todayPetrolRate) {
+    const dist = Number(trip.distanceKm) || 0;
+    const carCo2Kg = (Number(trip.carCo2Grams) || (dist * 170)) / 1000;
+    const thatDayPetrol = Number(trip.petrolPriceThatDay) || 102.12;
+    const homeEvRate = Number(trip.homeEvRateThatDay) || 7.0;
+    const publicEvRate = Number(trip.publicEvRateThatDay) || 20.0;
+
+    const litresUsed = dist / 15.0;
+    const costThatDay = litresUsed * thatDayPetrol;
+    const costToday = litresUsed * todayPetrolRate;
+    const priceDiffPerL = todayPetrolRate - thatDayPetrol;
+    const tripCostDiff = costToday - costThatDay;
+
+    const evKwh = (dist / 6.0) * 1.10;
+    const evCo2Kg = evKwh * 0.675;
+    const evHomeCost = evKwh * homeEvRate;
+    const evPublicCost = evKwh * publicEvRate;
+
+    const bikeCo2Kg = dist * 0.072;
+    const bikeCostThatDay = (dist / 45.0) * thatDayPetrol;
+
+    const actions = [];
+
+    if (dist <= 5) {
+        actions.push({
+            best: true,
+            title: "Walk or Bicycle (0 g Direct Tailpipe CO₂)",
+            desc: `Because this trip was only ${dist.toFixed(1)} km, walking or cycling would have avoided 100% of direct tailpipe emissions (${carCo2Kg.toFixed(2)} kg CO₂) and saved ₹${costThatDay.toFixed(2)} in fuel.`
+        });
+    } else if (dist <= 20) {
+        actions.push({
+            best: true,
+            title: "Bicycle or E-Cycle Commute",
+            desc: `At ${dist.toFixed(1)} km${trip.bikeDurationMins ? " (~" + formatTime(trip.bikeDurationMins) + ")" : ""}, cycling would have eliminated ${carCo2Kg.toFixed(2)} kg of tailpipe CO₂ and saved ₹${costThatDay.toFixed(2)}.`
+        });
+    } else {
+        actions.push({
+            best: true,
+            title: "Electric Vehicle (Home-Charged) or Intercity Train/Bus",
+            desc: `For a ${dist.toFixed(1)} km highway/intercity trip, driving a home-charged EV would have cut CO₂ from ${carCo2Kg.toFixed(2)} kg down to ${evCo2Kg.toFixed(2)} kg (saving ${(carCo2Kg - evCo2Kg).toFixed(2)} kg CO₂) and lowered energy cost from ₹${costThatDay.toFixed(2)} to ₹${evHomeCost.toFixed(2)} (saving ₹${(costThatDay - evHomeCost).toFixed(2)}).`
+        });
+    }
+
+    actions.push({
+        best: false,
+        title: "Public DC Fast-Charged EV",
+        desc: `Charging at a public DC fast charger (₹${publicEvRate.toFixed(2)}/kWh) would have cost ₹${evPublicCost.toFixed(2)} vs. ₹${costThatDay.toFixed(2)} in petrol, while still cutting emissions by ${(carCo2Kg - evCo2Kg).toFixed(2)} kg CO₂.`
+    });
+
+    actions.push({
+        best: false,
+        title: "Carpooling (3 Passengers) or Two-Wheeler",
+        desc: `Sharing the car with 2 co-travelers cuts per-person emissions by ~67% (to ${(carCo2Kg / 3).toFixed(2)} kg CO₂/person). A solo motorbike would have emitted ${bikeCo2Kg.toFixed(2)} kg CO₂ at a fuel cost of ₹${bikeCostThatDay.toFixed(2)}.`
+    });
+
+    return {
+        dist,
+        carCo2Kg,
+        litresUsed,
+        thatDayPetrol,
+        todayPetrolRate,
+        costThatDay,
+        costToday,
+        priceDiffPerL,
+        tripCostDiff,
+        evCo2Kg,
+        evHomeCost,
+        actions
+    };
 }
 
-renderHistory();
+function renderHistoryPage() {
+    const trips = getTripHistory();
+    const todayRate = parseFloat(document.getElementById("todayPetrolInput").value) || 102.12;
+    const statsEl = document.getElementById("summaryStats");
+    const spotlightEl = document.getElementById("lastTripSpotlight");
+    const listEl = document.getElementById("allTripsSection");
+
+    if (!trips.length) {
+        statsEl.innerHTML = "";
+        spotlightEl.innerHTML = `
+            <div class="panel empty-state">
+                <h2>No Trips Recorded Yet</h2>
+                <p>Plan and calculate a route on the <strong>Route Planner</strong> page—your trip details, fuel prices, duration, and carbon audit will automatically appear here.</p>
+                <a href="/" style="display:inline-block; margin-top:10px; padding:12px 20px; background:#176b35; color:white; text-decoration:none; border-radius:9px; font-weight:bold;">Go to Route Planner</a>
+            </div>
+        `;
+        listEl.innerHTML = "";
+        return;
+    }
+
+    if (selectedTripIndex >= trips.length) selectedTripIndex = 0;
+
+    let totalKm = 0;
+    let totalCarCo2Kg = 0;
+    let totalPotentialEvCo2SavedKg = 0;
+
+    trips.forEach(t => {
+        const a = computeTripAudit(t, todayRate);
+        totalKm += a.dist;
+        totalCarCo2Kg += a.carCo2Kg;
+        totalPotentialEvCo2SavedKg += Math.max(0, a.carCo2Kg - a.evCo2Kg);
+    });
+
+    statsEl.innerHTML = `
+        <div class="stat-card"><div class="label">Total Logged Trips</div><div class="val">${trips.length}</div></div>
+        <div class="stat-card"><div class="label">Total Distance Tracked</div><div class="val">${totalKm.toFixed(1)} km</div></div>
+        <div class="stat-card"><div class="label">Car Baseline CO₂</div><div class="val">${totalCarCo2Kg.toFixed(2)} kg</div></div>
+        <div class="stat-card"><div class="label">Max EV CO₂ Avoidable</div><div class="val" style="color:#176b35;">${totalPotentialEvCo2SavedKg.toFixed(2)} kg</div></div>
+    `;
+
+    const trip = trips[selectedTripIndex];
+    const audit = computeTripAudit(trip, todayRate);
+
+    let fuelComparisonText = "";
+    if (Math.abs(audit.priceDiffPerL) < 0.01) {
+        fuelComparisonText = `Petrol was <strong>₹${audit.thatDayPetrol.toFixed(2)}/L</strong> on that day—the <strong>exact same</strong> as today's rate (₹${audit.todayPetrolRate.toFixed(2)}/L), keeping the petrol trip cost unchanged at <strong>₹${audit.costThatDay.toFixed(2)}</strong>.`;
+    } else if (audit.priceDiffPerL > 0) {
+        fuelComparisonText = `Petrol was <strong>₹${audit.thatDayPetrol.toFixed(2)}/L</strong> on that day vs. <strong>₹${audit.todayPetrolRate.toFixed(2)}/L</strong> today (+₹${audit.priceDiffPerL.toFixed(2)}/L higher today). Taking this same petrol trip today would cost <strong>₹${audit.costToday.toFixed(2)}</strong> instead of <strong>₹${audit.costThatDay.toFixed(2)}</strong> (<strong>₹${audit.tripCostDiff.toFixed(2)} more</strong>).`;
+    } else {
+        fuelComparisonText = `Petrol was <strong>₹${audit.thatDayPetrol.toFixed(2)}/L</strong> on that day vs. <strong>₹${audit.todayPetrolRate.toFixed(2)}/L</strong> today (-₹${Math.abs(audit.priceDiffPerL).toFixed(2)}/L lower today). Taking this same petrol trip today would cost <strong>₹${audit.costToday.toFixed(2)}</strong> instead of <strong>₹${audit.costThatDay.toFixed(2)}</strong> (<strong>₹${Math.abs(audit.tripCostDiff).toFixed(2)} less</strong>).`;
+    }
+
+    const actionsHtml = audit.actions.map(act => `
+        <div class="action-item ${act.best ? 'best-choice' : ''}">
+            <strong>${act.best ? '🌟 Best Action: ' : '• '}${act.title}</strong><br>
+            ${act.desc}
+        </div>
+    `).join("");
+
+    spotlightEl.innerHTML = `
+        <div class="panel spotlight">
+            <div style="font-size:13px; font-weight:bold; color:#176b35; text-transform:uppercase;">
+                ${selectedTripIndex === 0 ? "🕒 Most Recent Trip Audit" : "🔍 Selected Past Trip Audit"} • ${formatDate(trip.timestamp)}
+            </div>
+            <div class="route-title">${trip.startName} → ${trip.endName}</div>
+            <div class="meta-pills">
+                <span class="pill">📏 Distance: ${audit.dist.toFixed(2)} km</span>
+                <span class="pill">⏱️ Car Duration: ${formatTime(trip.durationMins)}</span>
+                ${trip.bikeDurationMins ? `<span class="pill">🚲 Bike Duration: ${formatTime(trip.bikeDurationMins)}</span>` : ""}
+                <span class="pill">💨 Car CO₂ Emitted: ${formatCO2(trip.carCo2Grams)}</span>
+                <span class="pill">⛽ Fuel Used (~15 km/L): ${audit.litresUsed.toFixed(2)} L</span>
+            </div>
+
+            <div class="audit-grid">
+                <div class="audit-box">
+                    <h3>⛽ Fuel Price & Trip Cost Comparison (Then vs. Today)</h3>
+                    <p style="font-size:14px; line-height:1.55;">${fuelComparisonText}</p>
+                    <ul style="font-size:14px; line-height:1.6; padding-left:18px; margin:8px 0 0;">
+                        <li><strong>Cost on Trip Date:</strong> ₹${audit.costThatDay.toFixed(2)} (@ ₹${audit.thatDayPetrol.toFixed(2)}/L)</li>
+                        <li><strong>Cost at Today's Rate:</strong> ₹${audit.costToday.toFixed(2)} (@ ₹${audit.todayPetrolRate.toFixed(2)}/L)</li>
+                        <li><strong>Home-Charged EV Equivalent:</strong> ₹${audit.evHomeCost.toFixed(2)} (Saves ₹${Math.max(0, audit.costThatDay - audit.evHomeCost).toFixed(2)})</li>
+                    </ul>
+                </div>
+
+                <div class="audit-box">
+                    <h3>🌱 Actions That Could Have Avoided the Most CO₂</h3>
+                    ${actionsHtml}
+                </div>
+            </div>
+        </div>
+    `;
+
+    const cardsHtml = trips.map((t, idx) => `
+        <div class="history-card ${idx === selectedTripIndex ? 'selected' : ''}">
+            <div>
+                <div style="font-size:12px; color:#526b59;">${formatDate(t.timestamp)} ${idx === 0 ? "• Latest" : ""}</div>
+                <div style="font-size:17px; font-weight:bold; margin:3px 0;">${t.startName} → ${t.endName}</div>
+                <div style="font-size:13px; color:#334e3b;">
+                    ${Number(t.distanceKm).toFixed(2)} km • ${formatTime(t.durationMins)} • ${formatCO2(t.carCo2Grams)} • Petrol that day: ₹${Number(t.petrolPriceThatDay).toFixed(2)}/L
+                </div>
+            </div>
+            <div style="display:flex; gap:8px;">
+                <button type="button" class="btn-green" onclick="selectTrip(${idx})">Inspect Audit</button>
+            </div>
+        </div>
+    `).join("");
+
+    listEl.innerHTML = `
+        <div class="panel">
+            <h2>📚 All Saved Trips (${trips.length})</h2>
+            <p style="font-size:14px; color:#4b6352;">Click <strong>Inspect Audit</strong> on any trip to view its full fuel-price comparison and carbon-avoidance breakdown.</p>
+            ${cardsHtml}
+        </div>
+    `;
+}
+
+function selectTrip(index) {
+    selectedTripIndex = index;
+    renderHistoryPage();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function clearTripHistory() {
+    if (!confirm("Are you sure you want to delete all saved trip history from this browser?")) return;
+    localStorage.removeItem(HISTORY_STORAGE_KEY);
+    selectedTripIndex = 0;
+    renderHistoryPage();
+}
+
+function exportHistoryCSV() {
+    const trips = getTripHistory();
+    if (!trips.length) {
+        alert("No trip history available to export.");
+        return;
+    }
+    const todayRate = parseFloat(document.getElementById("todayPetrolInput").value) || 102.12;
+    const headers = [
+        "Date", "Start", "Destination", "Distance_km", "Car_Duration_mins",
+        "Car_CO2_kg", "Petrol_Rate_That_Day_INR", "Today_Petrol_Rate_INR",
+        "Petrol_Cost_That_Day_INR", "Petrol_Cost_Today_INR", "Home_EV_Cost_INR", "EV_CO2_Saved_kg"
+    ];
+    const rows = trips.map(t => {
+        const a = computeTripAudit(t, todayRate);
+        return [
+            `"${t.timestamp}"`,
+            `"${(t.startName || "").replace(/"/g, '""')}"`,
+            `"${(t.endName || "").replace(/"/g, '""')}"`,
+            a.dist.toFixed(2),
+            t.durationMins,
+            a.carCo2Kg.toFixed(2),
+            a.thatDayPetrol.toFixed(2),
+            a.todayPetrolRate.toFixed(2),
+            a.costThatDay.toFixed(2),
+            a.costToday.toFixed(2),
+            a.evHomeCost.toFixed(2),
+            Math.max(0, a.carCo2Kg - a.evCo2Kg).toFixed(2)
+        ].join(",");
+    });
+
+    const csvContent = "data:text/csv;charset=utf-8," + [headers.join(","), ...rows].join("\\n");
+    const encodedUri = encodeURI(csvContent);
+    const link = document.createElement("a");
+    link.setAttribute("href", encodedUri);
+    link.setAttribute("download", "eco_global_route_trip_history.csv");
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+}
+
+renderHistoryPage();
 </script>
 </body>
 </html>
