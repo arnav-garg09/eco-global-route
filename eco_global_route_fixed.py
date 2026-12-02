@@ -24,6 +24,21 @@ MODE_NAMES = {
     "foot-walking": "Walking"
 }
 
+FALLBACK_CITIES = [
+    ("New Delhi, Delhi, India", [77.2090, 28.6139]),
+    ("Ghaziabad, Uttar Pradesh, India", [77.4538, 28.6692]),
+    ("Haridwar, Uttarakhand, India", [78.1642, 29.9457]),
+    ("Dehradun, Uttarakhand, India", [78.0322, 30.3165]),
+    ("Rishikesh, Uttarakhand, India", [78.2676, 30.0869]),
+    ("Noida, Uttar Pradesh, India", [77.3910, 28.5355]),
+    ("Gurugram, Haryana, India", [77.0266, 28.4595]),
+    ("Jaipur, Rajasthan, India", [75.7873, 26.9124]),
+    ("Mumbai, Maharashtra, India", [72.8777, 19.0760]),
+    ("Bengaluru, Karnataka, India", [77.5946, 12.9716]),
+    ("Kolkata, West Bengal, India", [88.3639, 22.5726]),
+    ("Chennai, Tamil Nadu, India", [80.2707, 13.0827]),
+]
+
 
 @app.route("/")
 def home():
@@ -36,7 +51,7 @@ def history_page():
 
 
 # ============================================================
-# SEARCH PLACES (PHOTON WITH NOMINATIM FALLBACK FOR RENDER)
+# SEARCH PLACES (PHOTON -> ORS GEOCODE -> LOCAL FALLBACK)
 # ============================================================
 
 @app.route("/api/search", methods=["GET"])
@@ -47,13 +62,13 @@ def search_place():
 
     headers = {"User-Agent": "EcoGlobalRoute/1.0 (https://eco-global-routes.onrender.com/)"}
 
-    # 1. Try Photon first
+    # 1. Try Photon
     try:
         resp = requests.get(
             "https://photon.komoot.io/api/",
             params={"q": text, "limit": 6, "lang": "en"},
             headers=headers,
-            timeout=10,
+            timeout=8,
         )
         if resp.status_code == 200:
             results = []
@@ -78,38 +93,48 @@ def search_place():
             if results:
                 return jsonify(results[:5])
         else:
-            print("PHOTON NON-200:", resp.status_code, resp.text[:200])
+            print("PHOTON NON-200:", resp.status_code)
     except Exception as exc:
         print("PHOTON EXCEPTION:", repr(exc))
 
-    # 2. Fallback to OpenStreetMap Nominatim
-    try:
-        nom_resp = requests.get(
-            "https://nominatim.openstreetmap.org/search",
-            params={"q": text, "format": "json", "limit": 5, "accept-language": "en"},
-            headers=headers,
-            timeout=12,
-        )
-        if nom_resp.status_code == 200:
-            nom_results = []
-            for item in nom_resp.json():
-                lat = item.get("lat")
-                lon = item.get("lon")
-                display = item.get("display_name")
-                if lat is not None and lon is not None and display:
-                    nom_results.append({"name": display, "coordinates": [float(lon), float(lat)]})
-            if nom_results:
-                return jsonify(nom_results)
-        else:
-            print("NOMINATIM NON-200:", nom_resp.status_code, nom_resp.text[:200])
-    except Exception as exc:
-        print("NOMINATIM FALLBACK EXCEPTION:", repr(exc))
+    # 2. Try OpenRouteService Geocoding API if ORS_API_KEY is configured
+    if ORS_API_KEY:
+        try:
+            ors_resp = requests.get(
+                "https://api.openrouteservice.org/geocode/search",
+                params={"api_key": ORS_API_KEY, "text": text, "size": 5},
+                headers=headers,
+                timeout=10,
+            )
+            if ors_resp.status_code == 200:
+                ors_results = []
+                for feat in ors_resp.json().get("features", []):
+                    coords = (feat.get("geometry") or {}).get("coordinates")
+                    label = (feat.get("properties") or {}).get("label")
+                    if coords and len(coords) >= 2 and label:
+                        ors_results.append({"name": label, "coordinates": [float(coords[0]), float(coords[1])]})
+                if ors_results:
+                    return jsonify(ors_results)
+            else:
+                print("ORS GEOCODE NON-200:", ors_resp.status_code, ors_resp.text[:200])
+        except Exception as exc:
+            print("ORS GEOCODE EXCEPTION:", repr(exc))
+
+    # 3. Fallback to built-in major cities if external search is blocked/busy
+    q_lower = text.lower()
+    matched_local = [
+        {"name": label, "coordinates": coords}
+        for label, coords in FALLBACK_CITIES
+        if q_lower in label.lower()
+    ]
+    if matched_local:
+        return jsonify(matched_local[:5])
 
     return jsonify({"error": "Place search is busy. Please try again later."}), 502
 
 
 # ============================================================
-# REVERSE GEOCODE LIVE LOCATION (PHOTON)
+# REVERSE GEOCODE LIVE LOCATION (PHOTON -> LOCAL FALLBACK)
 # ============================================================
 
 @app.route("/api/reverse-geocode", methods=["GET"])
@@ -125,33 +150,29 @@ def reverse_geocode():
     headers = {"User-Agent": "EcoGlobalRoute/1.0 (https://eco-global-routes.onrender.com/)"}
 
     try:
-        resp = requests.get(url, params=params, headers=headers, timeout=12)
-        if resp.status_code != 200:
-            return jsonify({"name": f"{lat:.4f}, {lon:.4f}", "coordinates": [lon, lat]})
-
-        features = resp.json().get("features", [])
-        if not features:
-            return jsonify({"name": f"{lat:.4f}, {lon:.4f}", "coordinates": [lon, lat]})
-
-        props = features[0].get("properties", {})
-        name = (
-            props.get("name")
-            or props.get("street")
-            or props.get("district")
-            or props.get("city")
-            or "Current Location"
-        )
-        extra = ", ".join(p for p in [
-            props.get("city") if props.get("city") != name else None,
-            props.get("state"),
-            props.get("country")
-        ] if p)
-        label = f"{name}, {extra}" if extra else name
-
-        return jsonify({"name": label, "coordinates": [lon, lat]})
+        resp = requests.get(url, params=params, headers=headers, timeout=10)
+        if resp.status_code == 200:
+            features = resp.json().get("features", [])
+            if features:
+                props = features[0].get("properties", {})
+                name = (
+                    props.get("name")
+                    or props.get("street")
+                    or props.get("district")
+                    or props.get("city")
+                    or "Current Location"
+                )
+                extra = ", ".join(p for p in [
+                    props.get("city") if props.get("city") != name else None,
+                    props.get("state"),
+                    props.get("country")
+                ] if p)
+                label = f"{name}, {extra}" if extra else name
+                return jsonify({"name": label, "coordinates": [lon, lat]})
     except Exception as e:
         print("REVERSE GEOCODE ERROR:", repr(e))
-        return jsonify({"name": f"{lat:.4f}, {lon:.4f}", "coordinates": [lon, lat]})
+
+    return jsonify({"name": f"{lat:.4f}, {lon:.4f}", "coordinates": [lon, lat]})
 
 
 # ============================================================
