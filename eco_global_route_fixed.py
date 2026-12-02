@@ -291,54 +291,57 @@ def get_route_data(mode, start_coords, end_coords):
     if not ORS_API_KEY:
         return None
 
-    url = f"https://api.heigit.org/openrouteservice/v2/directions/{mode}/geojson"
+    endpoints = [
+        f"https://api.openrouteservice.org/v2/directions/{mode}/geojson",
+        f"https://api.heigit.org/openrouteservice/v2/directions/{mode}/geojson",
+    ]
     headers = {
         "Authorization": ORS_API_KEY,
         "Content-Type": "application/json",
-        "Accept": "application/json, application/geo+json"
+        "Accept": "application/json, application/geo+json",
     }
     body = {"coordinates": [start_coords, end_coords]}
 
-    try:
-        response = requests.post(url, json=body, headers=headers, timeout=90)
+    for url in endpoints:
+        try:
+            response = requests.post(url, json=body, headers=headers, timeout=20)
+            if response.status_code != 200:
+                print("ROUTE ERROR:", url, mode, response.status_code, response.text[:200])
+                continue
 
-        if response.status_code != 200:
-            print("ROUTE ERROR:", mode, response.status_code, response.text)
-            return None
+            data = response.json()
+            features = data.get("features", [])
+            if not features:
+                continue
 
-        data = response.json()
-        features = data.get("features", [])
-        if not features:
-            return None
+            feature = features[0]
+            summary = feature.get("properties", {}).get("summary", {})
+            distance_m = summary.get("distance")
+            duration_s = summary.get("duration")
 
-        feature = features[0]
-        summary = feature.get("properties", {}).get("summary", {})
-        distance_m = summary.get("distance")
-        duration_s = summary.get("duration")
+            if distance_m is None or duration_s is None:
+                continue
 
-        if distance_m is None or duration_s is None:
-            return None
+            distance_km = distance_m / 1000
+            duration_mins = duration_s / 60
+            emission_factor = EMISSION_FACTORS.get(mode, 0)
+            co2_g = distance_km * emission_factor
 
-        distance_km = distance_m / 1000
-        duration_mins = duration_s / 60
-        emission_factor = EMISSION_FACTORS.get(mode, 0)
-        co2_g = distance_km * emission_factor
+            return {
+                "mode": mode,
+                "name": MODE_NAMES.get(mode, mode),
+                "distance_km": round(distance_km, 2),
+                "duration_mins": round(duration_mins, 1),
+                "co2_g": round(co2_g, 1),
+                "geometry": feature.get("geometry", {}),
+            }
 
-        return {
-            "mode": mode,
-            "name": MODE_NAMES.get(mode, mode),
-            "distance_km": round(distance_km, 2),
-            "duration_mins": round(duration_mins, 1),
-            "co2_g": round(co2_g, 1),
-            "geometry": feature.get("geometry", {})
-        }
+        except requests.exceptions.Timeout:
+            print("Route timed out:", url, mode)
+        except Exception as e:
+            print("Route exception:", url, mode, repr(e))
 
-    except requests.exceptions.Timeout:
-        print("Route timed out:", mode)
-        return None
-    except Exception as e:
-        print("Route exception:", repr(e))
-        return None
+    return None
 
 
 # ============================================================
@@ -979,7 +982,14 @@ async function calculateRoutes() {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ start: startCoords, end: endCoords })
         });
-        const data = await response.json();
+        const rawText = await response.text();
+        let data;
+        try {
+            data = JSON.parse(rawText);
+        } catch (parseErr) {
+            throw new Error(`Server returned an unexpected response (HTTP ${response.status}). Please try again.`);
+        }
+
         if (!response.ok) {
             throw new Error(data.error || "Route calculation failed.");
         }
