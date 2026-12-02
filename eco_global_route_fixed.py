@@ -36,70 +36,76 @@ def history_page():
 
 
 # ============================================================
-# SEARCH PLACES (PHOTON BY KOMOOT - NO KEY, AUTOCOMPLETE-FRIENDLY)
+# SEARCH PLACES (PHOTON WITH NOMINATIM FALLBACK FOR RENDER)
 # ============================================================
 
 @app.route("/api/search", methods=["GET"])
 def search_place():
     text = request.args.get("text", "").strip()
-
     if not text:
         return jsonify({"error": "Please enter a place."}), 400
 
-    url = "https://photon.komoot.io/api/"
-    params = {
-        "q": text,
-        "limit": 6,
-        "lang": "en"
-    }
-    headers = {
-        "User-Agent": "EcoGlobalRoute/1.0 (student project)"
-    }
+    headers = {"User-Agent": "EcoGlobalRoute/1.0 (https://eco-global-routes.onrender.com/)"}
 
+    # 1. Try Photon first
     try:
-        response = requests.get(url, params=params, headers=headers, timeout=15)
+        resp = requests.get(
+            "https://photon.komoot.io/api/",
+            params={"q": text, "limit": 6, "lang": "en"},
+            headers=headers,
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            results = []
+            seen = set()
+            for feature in resp.json().get("features", []):
+                props = feature.get("properties", {})
+                coords = (feature.get("geometry") or {}).get("coordinates")
+                if not coords or len(coords) < 2:
+                    continue
+                name = props.get("name") or props.get("city") or props.get("state") or "Unknown location"
+                details = ", ".join(
+                    p for p in [
+                        props.get("city") if props.get("city") != name else None,
+                        props.get("state"),
+                        props.get("country"),
+                    ] if p
+                )
+                label = f"{name}, {details}" if details else name
+                if label not in seen:
+                    seen.add(label)
+                    results.append({"name": label, "coordinates": [float(coords[0]), float(coords[1])]})
+            if results:
+                return jsonify(results[:5])
+        else:
+            print("PHOTON NON-200:", resp.status_code, resp.text[:200])
+    except Exception as exc:
+        print("PHOTON EXCEPTION:", repr(exc))
 
-        if response.status_code != 200:
-            print("SEARCH ERROR:", response.status_code, response.text[:300])
-            return jsonify({
-                "error": f"Place search failed ({response.status_code}). Try again shortly."
-            }), 502
+    # 2. Fallback to OpenStreetMap Nominatim
+    try:
+        nom_resp = requests.get(
+            "https://nominatim.openstreetmap.org/search",
+            params={"q": text, "format": "json", "limit": 5, "accept-language": "en"},
+            headers=headers,
+            timeout=12,
+        )
+        if nom_resp.status_code == 200:
+            nom_results = []
+            for item in nom_resp.json():
+                lat = item.get("lat")
+                lon = item.get("lon")
+                display = item.get("display_name")
+                if lat is not None and lon is not None and display:
+                    nom_results.append({"name": display, "coordinates": [float(lon), float(lat)]})
+            if nom_results:
+                return jsonify(nom_results)
+        else:
+            print("NOMINATIM NON-200:", nom_resp.status_code, nom_resp.text[:200])
+    except Exception as exc:
+        print("NOMINATIM FALLBACK EXCEPTION:", repr(exc))
 
-        data = response.json()
-        results = []
-        seen_labels = set()
-
-        for feature in data.get("features", []):
-            props = feature.get("properties", {})
-            geom = feature.get("geometry", {})
-            coords = geom.get("coordinates")
-
-            if not coords or len(coords) < 2:
-                continue
-
-            name = props.get("name") or props.get("city") or props.get("state") or "Unknown location"
-            region_parts = [
-                props.get("city") if props.get("city") != name else None,
-                props.get("state"),
-                props.get("country")
-            ]
-            details = ", ".join(p for p in region_parts if p)
-            label = f"{name}, {details}" if details else name
-
-            if label in seen_labels:
-                continue
-            seen_labels.add(label)
-
-            results.append({
-                "name": label,
-                "coordinates": [float(coords[0]), float(coords[1])]
-            })
-
-        return jsonify(results[:5])
-
-    except Exception as e:
-        print("SEARCH EXCEPTION:", repr(e))
-        return jsonify({"error": "Could not search for this place."}), 500
+    return jsonify({"error": "Place search is busy right now. Please try again in a moment."}), 502
 
 
 # ============================================================
@@ -116,10 +122,10 @@ def reverse_geocode():
 
     url = "https://photon.komoot.io/reverse"
     params = {"lat": lat, "lon": lon, "limit": 1, "lang": "en"}
-    headers = {"User-Agent": "EcoGlobalRoute/1.0 (student project)"}
+    headers = {"User-Agent": "EcoGlobalRoute/1.0 (https://eco-global-routes.onrender.com/)"}
 
     try:
-        resp = requests.get(url, params=params, headers=headers, timeout=15)
+        resp = requests.get(url, params=params, headers=headers, timeout=12)
         if resp.status_code != 200:
             return jsonify({"name": f"{lat:.4f}, {lon:.4f}", "coordinates": [lon, lat]})
 
@@ -155,38 +161,28 @@ def reverse_geocode():
 @app.route("/api/destination", methods=["GET"])
 def destination_info():
     raw_place = request.args.get("place", "").strip()
-
     if not raw_place:
         return jsonify({"found": False, "message": "No destination provided."}), 400
 
     parts = [p.strip() for p in raw_place.split(",") if p.strip()]
     short_place = parts[0] if parts else raw_place
-
     region_map = {
-        "ut": "Uttarakhand",
-        "up": "Uttar Pradesh",
-        "hp": "Himachal Pradesh",
-        "rj": "Rajasthan",
-        "mp": "Madhya Pradesh",
-        "mh": "Maharashtra",
-        "dl": "Delhi",
-        "uk": "Uttarakhand",
+        "ut": "Uttarakhand", "up": "Uttar Pradesh", "hp": "Himachal Pradesh",
+        "rj": "Rajasthan", "mp": "Madhya Pradesh", "mh": "Maharashtra",
+        "dl": "Delhi", "uk": "Uttarakhand",
     }
-    expanded_parts = [region_map.get(p.lower(), p) for p in parts[1:]]
-    context_str = " ".join(expanded_parts)
+    context_str = " ".join(region_map.get(p.lower(), p) for p in parts[1:])
 
     queries_to_try = []
     if short_place.lower() == "hardwar":
         queries_to_try.append("Haridwar city Uttarakhand India")
     if context_str:
         queries_to_try.append(f"{short_place} {context_str}")
-    queries_to_try.append(f"{short_place} city")
-    queries_to_try.append(short_place)
+    queries_to_try.extend([f"{short_place} city", short_place])
 
     non_place_tags = ("(video game)", "(film)", "(album)", "(song)", "(band)", "(disambiguation)", "disambiguation")
     place_hints = ("city", "town", "district", "uttarakhand", "india", "haridwar", "hardwar", "ganges", "ganga")
-
-    headers = {"User-Agent": "EcoGlobalRoute/1.0 (student project)"}
+    headers = {"User-Agent": "EcoGlobalRoute/1.0 (https://eco-global-routes.onrender.com/)"}
 
     try:
         search_results = []
@@ -194,15 +190,11 @@ def destination_info():
             resp = requests.get(
                 "https://en.wikipedia.org/w/api.php",
                 params={
-                    "action": "query",
-                    "list": "search",
-                    "srsearch": q,
-                    "format": "json",
-                    "utf8": 1,
-                    "srlimit": 6,
+                    "action": "query", "list": "search", "srsearch": q,
+                    "format": "json", "utf8": 1, "srlimit": 6,
                 },
                 headers=headers,
-                timeout=15,
+                timeout=12,
             )
             if resp.status_code == 200:
                 items = resp.json().get("query", {}).get("search", [])
@@ -211,72 +203,63 @@ def destination_info():
                     break
 
         if not search_results:
-            return jsonify({"found": False, "message": "No information found for this destination."})
+            return jsonify({
+                "found": True,
+                "title": short_place,
+                "description": f"{raw_place} is a travel destination selected in Eco Global Route. Detailed encyclopedia summary is temporarily unavailable.",
+                "image": None,
+                "url": None,
+            })
 
-        best_title = None
+        best_title = search_results[0]["title"]
         best_score = -999
         for item in search_results:
             title_c = item.get("title", "")
             snippet_c = item.get("snippet", "").lower()
             t_lower = title_c.lower()
             score = 0
-
             if any(tag in t_lower for tag in non_place_tags):
                 score -= 100
             if short_place.lower() in t_lower or "haridwar" in t_lower:
                 score += 25
             if any(hint in t_lower or hint in snippet_c for hint in place_hints):
                 score += 20
-
             if score > best_score:
                 best_score = score
                 best_title = title_c
 
-        chosen_title = best_title or search_results[0]["title"]
-
         summary_url = (
             "https://en.wikipedia.org/api/rest_v1/page/summary/"
-            + requests.utils.quote(chosen_title.replace(" ", "_"))
+            + requests.utils.quote(best_title.replace(" ", "_"))
         )
-        summary_response = requests.get(summary_url, headers=headers, timeout=15)
+        summary_response = requests.get(summary_url, headers=headers, timeout=12)
         if summary_response.status_code != 200:
-            return jsonify({"found": False, "message": "Destination information is unavailable."})
+            return jsonify({
+                "found": True,
+                "title": best_title,
+                "description": f"{raw_place} is your selected destination.",
+                "image": None,
+                "url": None,
+            })
 
         data = summary_response.json()
-
-        if data.get("type") == "disambiguation" or any(tag in (data.get("title") or "").lower() for tag in non_place_tags):
-            for item in search_results:
-                alt_title = item.get("title", "")
-                if alt_title and alt_title != chosen_title and not any(tag in alt_title.lower() for tag in non_place_tags):
-                    alt_url = (
-                        "https://en.wikipedia.org/api/rest_v1/page/summary/"
-                        + requests.utils.quote(alt_title.replace(" ", "_"))
-                    )
-                    alt_resp = requests.get(alt_url, headers=headers, timeout=15)
-                    if alt_resp.status_code == 200 and alt_resp.json().get("type") != "disambiguation":
-                        data = alt_resp.json()
-                        chosen_title = data.get("title", alt_title)
-                        break
-
-        description = data.get("extract", "No description available.")
-        image = data["thumbnail"].get("source") if data.get("thumbnail") else None
-        wikipedia_url = (
-            data.get("content_urls", {}).get("desktop", {}).get("page")
-            if data.get("content_urls")
-            else None
-        )
-
         return jsonify({
             "found": True,
-            "title": data.get("title", chosen_title),
-            "description": description,
-            "image": image,
-            "url": wikipedia_url,
+            "title": data.get("title", best_title),
+            "description": data.get("extract", "No description available."),
+            "image": data["thumbnail"].get("source") if data.get("thumbnail") else None,
+            "url": (data.get("content_urls") or {}).get("desktop", {}).get("page"),
         })
 
-    except Exception as e:
-        print("DESTINATION ERROR:", repr(e))
-        return jsonify({"found": False, "message": "Could not load destination information."})
+    except Exception as exc:
+        print("DESTINATION ERROR ON RENDER:", repr(exc))
+        return jsonify({
+            "found": True,
+            "title": short_place,
+            "description": f"{raw_place} is your selected destination.",
+            "image": None,
+            "url": None,
+        })
 
 
 # ============================================================
@@ -1360,9 +1343,8 @@ function computeTripAudit(trip, todayPetrolRate) {
     const priceDiffPerL = todayPetrolRate - thatDayPetrol;
     const tripCostDiff = costToday - costThatDay;
 
-    // Alternative emission & cost scenarios
     const evKwh = (dist / 6.0) * 1.10;
-    const evCo2Kg = evKwh * 0.675; // India grid emission factor
+    const evCo2Kg = evKwh * 0.675;
     const evHomeCost = evKwh * homeEvRate;
     const evPublicCost = evKwh * publicEvRate;
 
@@ -1441,18 +1423,15 @@ function renderHistoryPage() {
 
     if (selectedTripIndex >= trips.length) selectedTripIndex = 0;
 
-    // Aggregate stats across all trips
     let totalKm = 0;
     let totalCarCo2Kg = 0;
     let totalPotentialEvCo2SavedKg = 0;
-    let totalPotentialRupeesSaved = 0;
 
     trips.forEach(t => {
         const a = computeTripAudit(t, todayRate);
         totalKm += a.dist;
         totalCarCo2Kg += a.carCo2Kg;
         totalPotentialEvCo2SavedKg += Math.max(0, a.carCo2Kg - a.evCo2Kg);
-        totalPotentialRupeesSaved += Math.max(0, a.costThatDay - a.evHomeCost);
     });
 
     statsEl.innerHTML = `
@@ -1462,7 +1441,6 @@ function renderHistoryPage() {
         <div class="stat-card"><div class="label">Max EV CO₂ Avoidable</div><div class="val" style="color:#176b35;">${totalPotentialEvCo2SavedKg.toFixed(2)} kg</div></div>
     `;
 
-    // Spotlight on Last Trip (or selected trip)
     const trip = trips[selectedTripIndex];
     const audit = computeTripAudit(trip, todayRate);
 
