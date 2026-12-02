@@ -105,7 +105,7 @@ def search_place():
     except Exception as exc:
         print("NOMINATIM FALLBACK EXCEPTION:", repr(exc))
 
-    return jsonify({"error": "Place search is busy right now. Please try again in a moment."}), 502
+    return jsonify({"error": "Place search is busy. Please try again later."}), 502
 
 
 # ============================================================
@@ -804,14 +804,14 @@ async function searchPlace(input, resultsBox, type) {
         if (!response.ok) {
             const message = document.createElement("div");
             message.className = "result";
-            message.textContent = results.error || "Place search is temporarily unavailable.";
+            message.textContent = results.error || "Place search is busy. Please try again later.";
             resultsBox.appendChild(message);
             return;
         }
         if (!Array.isArray(results) || results.length === 0) {
             const message = document.createElement("div");
             message.className = "result";
-            message.textContent = "No places found. Try a more specific search.";
+            message.textContent = "Place search is busy. Please try again later.";
             resultsBox.appendChild(message);
             return;
         }
@@ -839,6 +839,11 @@ async function searchPlace(input, resultsBox, type) {
         });
     } catch(error) {
         console.log(error);
+        resultsBox.innerHTML = "";
+        const message = document.createElement("div");
+        message.className = "result";
+        message.textContent = "Place search is busy. Please try again later.";
+        resultsBox.appendChild(message);
     }
 }
 
