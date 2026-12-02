@@ -30,8 +30,13 @@ def home():
     return render_template_string(HTML_PAGE)
 
 
+@app.route("/history")
+def history_page():
+    return render_template_string(HISTORY_HTML_PAGE)
+
+
 # ============================================================
-# SEARCH PLACES (PHOTON BY KOMOOT - NO KEY, AUTOCOMPLETE-FRIENDLY)
+# SEARCH PLACES
 # ============================================================
 
 @app.route("/api/search", methods=["GET"])
@@ -41,106 +46,47 @@ def search_place():
     if not text:
         return jsonify({"error": "Please enter a place."}), 400
 
-    url = "https://photon.komoot.io/api/"
+    if not ORS_API_KEY:
+        return jsonify({"error": "Location search is not configured. Set ORS_API_KEY."}), 503
+
+    url = "https://api.heigit.org/pelias/v1/autocomplete"
     params = {
-        "q": text,
-        "limit": 6,
-        "lang": "en"
+        "text": text,
+        "size": 5
     }
     headers = {
-        "User-Agent": "EcoGlobalRoute/1.0 (student project)"
+        "Authorization": ORS_API_KEY,
+        "Accept": "application/json"
     }
 
     try:
-        response = requests.get(url, params=params, headers=headers, timeout=15)
+        response = requests.get(url, params=params, headers=headers, timeout=20)
 
         if response.status_code != 200:
-            print("SEARCH ERROR:", response.status_code, response.text[:300])
+            print("SEARCH ERROR:", response.status_code, response.text)
             return jsonify({
-                "error": f"Place search failed ({response.status_code}). Try again shortly."
+                "error": f"Place search failed ({response.status_code}). Check terminal for details."
             }), 502
 
         data = response.json()
         results = []
-        seen_labels = set()
 
         for feature in data.get("features", []):
-            props = feature.get("properties", {})
-            geom = feature.get("geometry", {})
-            coords = geom.get("coordinates")
+            properties = feature.get("properties", {})
+            geometry = feature.get("geometry", {})
+            coordinates = geometry.get("coordinates")
 
-            if not coords or len(coords) < 2:
-                continue
+            if coordinates:
+                results.append({
+                    "name": properties.get("label", "Unknown location"),
+                    "coordinates": coordinates
+                })
 
-            name = props.get("name") or props.get("city") or props.get("state") or "Unknown location"
-            region_parts = [
-                props.get("city") if props.get("city") != name else None,
-                props.get("state"),
-                props.get("country")
-            ]
-            details = ", ".join(p for p in region_parts if p)
-            label = f"{name}, {details}" if details else name
-
-            if label in seen_labels:
-                continue
-            seen_labels.add(label)
-
-            results.append({
-                "name": label,
-                "coordinates": [float(coords[0]), float(coords[1])]
-            })
-
-        return jsonify(results[:5])
+        return jsonify(results)
 
     except Exception as e:
         print("SEARCH EXCEPTION:", repr(e))
         return jsonify({"error": "Could not search for this place."}), 500
-
-
-# ============================================================
-# REVERSE GEOCODE LIVE LOCATION (PHOTON)
-# ============================================================
-
-@app.route("/api/reverse-geocode", methods=["GET"])
-def reverse_geocode():
-    try:
-        lat = float(request.args.get("lat"))
-        lon = float(request.args.get("lon"))
-    except (TypeError, ValueError):
-        return jsonify({"error": "Valid lat and lon are required."}), 400
-
-    url = "https://photon.komoot.io/reverse"
-    params = {"lat": lat, "lon": lon, "limit": 1, "lang": "en"}
-    headers = {"User-Agent": "EcoGlobalRoute/1.0 (student project)"}
-
-    try:
-        resp = requests.get(url, params=params, headers=headers, timeout=15)
-        if resp.status_code != 200:
-            return jsonify({"name": f"{lat:.4f}, {lon:.4f}", "coordinates": [lon, lat]})
-
-        features = resp.json().get("features", [])
-        if not features:
-            return jsonify({"name": f"{lat:.4f}, {lon:.4f}", "coordinates": [lon, lat]})
-
-        props = features[0].get("properties", {})
-        name = (
-            props.get("name")
-            or props.get("street")
-            or props.get("district")
-            or props.get("city")
-            or "Current Location"
-        )
-        extra = ", ".join(p for p in [
-            props.get("city") if props.get("city") != name else None,
-            props.get("state"),
-            props.get("country")
-        ] if p)
-        label = f"{name}, {extra}" if extra else name
-
-        return jsonify({"name": label, "coordinates": [lon, lat]})
-    except Exception as e:
-        print("REVERSE GEOCODE ERROR:", repr(e))
-        return jsonify({"name": f"{lat:.4f}, {lon:.4f}", "coordinates": [lon, lat]})
 
 
 # ============================================================
@@ -149,110 +95,41 @@ def reverse_geocode():
 
 @app.route("/api/destination", methods=["GET"])
 def destination_info():
-    raw_place = request.args.get("place", "").strip()
+    place = request.args.get("place", "").strip()
 
-    if not raw_place:
+    if not place:
         return jsonify({"found": False, "message": "No destination provided."}), 400
 
-    parts = [p.strip() for p in raw_place.split(",") if p.strip()]
-    short_place = parts[0] if parts else raw_place
-
-    region_map = {
-        "ut": "Uttarakhand",
-        "up": "Uttar Pradesh",
-        "hp": "Himachal Pradesh",
-        "rj": "Rajasthan",
-        "mp": "Madhya Pradesh",
-        "mh": "Maharashtra",
-        "dl": "Delhi",
-        "uk": "Uttarakhand",
-    }
-    expanded_parts = [region_map.get(p.lower(), p) for p in parts[1:]]
-    context_str = " ".join(expanded_parts)
-
-    queries_to_try = []
-    if short_place.lower() == "hardwar":
-        queries_to_try.append("Haridwar city Uttarakhand India")
-    if context_str:
-        queries_to_try.append(f"{short_place} {context_str}")
-    queries_to_try.append(f"{short_place} city")
-    queries_to_try.append(short_place)
-
-    non_place_tags = ("(video game)", "(film)", "(album)", "(song)", "(band)", "(disambiguation)", "disambiguation")
-    place_hints = ("city", "town", "district", "uttarakhand", "india", "haridwar", "hardwar", "ganges", "ganga")
-
-    headers = {"User-Agent": "EcoGlobalRoute/1.0 (student project)"}
-
     try:
-        search_results = []
-        for q in queries_to_try:
-            resp = requests.get(
-                "https://en.wikipedia.org/w/api.php",
-                params={
-                    "action": "query",
-                    "list": "search",
-                    "srsearch": q,
-                    "format": "json",
-                    "utf8": 1,
-                    "srlimit": 6,
-                },
-                headers=headers,
-                timeout=15,
-            )
-            if resp.status_code == 200:
-                items = resp.json().get("query", {}).get("search", [])
-                if items:
-                    search_results = items
-                    break
+        headers = {"User-Agent": "EcoGlobalRoute/1.0"}
+        search_url = "https://en.wikipedia.org/w/api.php"
+        search_params = {
+            "action": "query",
+            "list": "search",
+            "srsearch": place,
+            "format": "json",
+            "utf8": 1,
+            "srlimit": 1
+        }
+
+        search_response = requests.get(search_url, params=search_params, headers=headers, timeout=15)
+        if search_response.status_code != 200:
+            return jsonify({"found": False, "message": "Could not search for destination information."})
+
+        search_data = search_response.json()
+        search_results = search_data.get("query", {}).get("search", [])
 
         if not search_results:
             return jsonify({"found": False, "message": "No information found for this destination."})
 
-        best_title = None
-        best_score = -999
-        for item in search_results:
-            title_c = item.get("title", "")
-            snippet_c = item.get("snippet", "").lower()
-            t_lower = title_c.lower()
-            score = 0
+        title = search_results[0]["title"]
+        summary_url = "https://en.wikipedia.org/api/rest_v1/page/summary/" + title.replace(" ", "_")
 
-            if any(tag in t_lower for tag in non_place_tags):
-                score -= 100
-            if short_place.lower() in t_lower or "haridwar" in t_lower:
-                score += 25
-            if any(hint in t_lower or hint in snippet_c for hint in place_hints):
-                score += 20
-
-            if score > best_score:
-                best_score = score
-                best_title = title_c
-
-        chosen_title = best_title or search_results[0]["title"]
-
-        summary_url = (
-            "https://en.wikipedia.org/api/rest_v1/page/summary/"
-            + requests.utils.quote(chosen_title.replace(" ", "_"))
-        )
         summary_response = requests.get(summary_url, headers=headers, timeout=15)
         if summary_response.status_code != 200:
             return jsonify({"found": False, "message": "Destination information is unavailable."})
 
         data = summary_response.json()
-
-        if data.get("type") == "disambiguation" or any(tag in (data.get("title") or "").lower() for tag in non_place_tags):
-            for item in search_results:
-                alt_title = item.get("title", "")
-                if alt_title and alt_title != chosen_title and not any(tag in alt_title.lower() for tag in non_place_tags):
-                    alt_url = (
-                        "https://en.wikipedia.org/api/rest_v1/page/summary/"
-                        + requests.utils.quote(alt_title.replace(" ", "_"))
-                    )
-                    alt_resp = requests.get(alt_url, headers=headers, timeout=15)
-                    if alt_resp.status_code == 200 and alt_resp.json().get("type") != "disambiguation":
-                        data = alt_resp.json()
-                        chosen_title = data.get("title", alt_title)
-                        break
-
         description = data.get("extract", "No description available.")
         image = data["thumbnail"].get("source") if data.get("thumbnail") else None
         wikipedia_url = (
@@ -263,10 +140,10 @@ def destination_info():
 
         return jsonify({
             "found": True,
-            "title": data.get("title", chosen_title),
+            "title": data.get("title", title),
             "description": description,
             "image": image,
-            "url": wikipedia_url,
+            "url": wikipedia_url
         })
 
     except Exception as e:
@@ -570,17 +447,17 @@ body { margin: 0; font-family: Arial, sans-serif; background: #eef7f0; color: #1
 header { background: #176b35; color: white; text-align: center; padding: 25px; }
 header h1 { margin: 0; font-size: 32px; }
 header p { margin: 8px 0 0; }
+.nav-bar { display: flex; justify-content: center; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
+.nav-link { text-decoration: none; color: white; background: rgba(255,255,255,0.16); padding: 8px 16px; border-radius: 999px; font-weight: bold; font-size: 14px; }
+.nav-link:hover { background: rgba(255,255,255,0.28); }
+.nav-link.active { background: white; color: #176b35; }
 .container { max-width: 1200px; margin: auto; padding: 20px; }
 .panel { background: white; padding: 20px; border-radius: 15px; box-shadow: 0 4px 15px rgba(0,0,0,0.08); margin-bottom: 20px; }
 .search-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 15px; }
 .search-box { position: relative; }
-.start-label-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 7px; gap: 8px; }
-.start-label-row label { margin: 0; }
-.loc-btn { padding: 4px 10px; font-size: 12px; background: #e6f4ea; color: #176b35; border-radius: 6px; }
-.loc-btn:hover { background: #d4ecdc; }
 label { display: block; font-weight: bold; margin-bottom: 7px; }
 input { width: 100%; padding: 13px; border: 2px solid #d7e5da; border-radius: 9px; font-size: 16px; }
-.search-results { position: absolute; top: 76px; left: 0; width: 100%; background: white; z-index: 3000; box-shadow: 0 5px 15px rgba(0,0,0,0.15); border-radius: 8px; overflow: hidden; }
+.search-results { position: absolute; top: 70px; left: 0; width: 100%; background: white; z-index: 3000; box-shadow: 0 5px 15px rgba(0,0,0,0.15); border-radius: 8px; overflow: hidden; }
 .result { padding: 12px; cursor: pointer; border-bottom: 1px solid #eee; }
 .result:hover { background: #edf8ef; }
 button { border: none; border-radius: 9px; padding: 13px 20px; font-size: 16px; font-weight: bold; cursor: pointer; }
@@ -635,20 +512,21 @@ button { border: none; border-radius: 9px; padding: 13px 20px; font-size: 16px; 
 <header>
 <h1>🌱 Eco Global Route</h1>
 <p>Carbon Detector & Eco-Friendly Route Planner</p>
+<nav class="nav-bar">
+<a href="/" class="nav-link active">🗺️ Route Planner</a>
+<a href="/history" class="nav-link">📜 History (<span id="historyCount">0</span>)</a>
+</nav>
 </header>
 <div class="container">
 <div class="panel">
 <div class="search-grid">
 <div class="search-box">
-<div class="start-label-row">
-<label for="startInput">Starting Point</label>
-<button type="button" class="loc-btn" onclick="useCurrentLocation(true)">📍 Use My Location</button>
-</div>
+<label>Starting Point</label>
 <input id="startInput" placeholder="Search starting location..." autocomplete="off">
 <div id="startResults" class="search-results"></div>
 </div>
 <div class="search-box">
-<label for="endInput">Destination</label>
+<label>Destination</label>
 <input id="endInput" placeholder="Search destination..." autocomplete="off">
 <div id="endResults" class="search-results"></div>
 </div>
@@ -727,6 +605,40 @@ button { border: none; border-radius: 9px; padding: 13px 20px; font-size: 16px; 
     <div class="chat-note">AI responses can be inaccurate. Verify important travel information independently.</div>
 </section>
 <script>
+const HISTORY_KEY = "eco_trip_history_v1";
+
+function loadHistory() {
+    try {
+        const raw = localStorage.getItem(HISTORY_KEY);
+        const list = raw ? JSON.parse(raw) : [];
+        return Array.isArray(list) ? list : [];
+    } catch (e) {
+        return [];
+    }
+}
+
+function updateHistoryCount() {
+    const el = document.getElementById("historyCount");
+    if (el) el.textContent = loadHistory().length;
+}
+
+function saveTripToHistory(routes) {
+    const primary = routes.find(r => r.mode === "driving-car") || routes[0];
+    const entry = {
+        timestamp: new Date().toISOString(),
+        startName: document.getElementById("startInput").value.trim() || "Start",
+        endName: document.getElementById("endInput").value.trim() || "Destination",
+        distanceKm: primary.distance_km,
+        durationMins: primary.duration_mins,
+        co2Grams: primary.co2_g
+    };
+    const trips = loadHistory();
+    trips.unshift(entry);
+    if (trips.length > 50) trips.length = 50;
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(trips));
+    updateHistoryCount();
+}
+
 const map = L.map("map").setView([28.6139, 77.2090], 5);
 L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
     maxZoom: 19,
@@ -791,53 +703,6 @@ async function searchPlace(input, resultsBox, type) {
         console.log(error);
     }
 }
-
-async function useCurrentLocation(showAlerts = false) {
-    if (!navigator.geolocation) {
-        if (showAlerts) showStatus("Geolocation is not supported by your browser.");
-        return;
-    }
-
-    if (showAlerts) showStatus("Requesting your current location...");
-
-    navigator.geolocation.getCurrentPosition(
-        async (position) => {
-            const lat = position.coords.latitude;
-            const lon = position.coords.longitude;
-            const coords = [lon, lat];
-
-            startCoords = coords;
-            if (startMarker) map.removeLayer(startMarker);
-            startMarker = L.marker([lat, lon]).addTo(map).bindPopup("Starting Point (Current Location)");
-            map.setView([lat, lon], 12);
-
-            document.getElementById("startInput").value = `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
-
-            try {
-                const res = await fetch(`/api/reverse-geocode?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`);
-                const data = await res.json();
-                if (res.ok && data.name) {
-                    document.getElementById("startInput").value = data.name;
-                }
-            } catch (err) {
-                console.log(err);
-            }
-
-            if (showAlerts) showStatus("Starting point set to your current location!");
-        },
-        (error) => {
-            if (showAlerts) {
-                if (error.code === error.PERMISSION_DENIED) {
-                    showStatus("Location permission was denied. You can still type your starting point manually.");
-                } else {
-                    showStatus("Could not fetch your current location.");
-                }
-            }
-        },
-        { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
-    );
-}
-
 let startTimer;
 let endTimer;
 document.getElementById("startInput").addEventListener("input", function() {
@@ -915,6 +780,7 @@ async function calculateRoutes() {
             drawRoute(route, index === 0);
         });
         showResults(routes);
+        saveTripToHistory(routes);
 
         const primaryDistance = routes[0].distance_km;
         updateCostAndStations(primaryDistance);
@@ -1147,7 +1013,106 @@ async function sendChatMessage() {
 }
 chatSend.addEventListener("click", sendChatMessage);
 chatInput.addEventListener("keydown", event => { if (event.key === "Enter") sendChatMessage(); });
-useCurrentLocation(false);
+updateHistoryCount();
+</script>
+</body>
+</html>
+"""
+
+
+# ============================================================
+# WEBSITE - HISTORY PAGE (/history)
+# ============================================================
+
+HISTORY_HTML_PAGE = """
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>History - Eco Global Route</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; font-family: Arial, sans-serif; background: #eef7f0; color: #17351f; }
+header { background: #176b35; color: white; text-align: center; padding: 25px; }
+header h1 { margin: 0; font-size: 32px; }
+header p { margin: 8px 0 0; }
+.nav-bar { display: flex; justify-content: center; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
+.nav-link { text-decoration: none; color: white; background: rgba(255,255,255,0.16); padding: 8px 16px; border-radius: 999px; font-weight: bold; font-size: 14px; }
+.nav-link:hover { background: rgba(255,255,255,0.28); }
+.nav-link.active { background: white; color: #176b35; }
+.container { max-width: 1000px; margin: auto; padding: 20px; }
+.panel { background: white; padding: 20px; border-radius: 15px; box-shadow: 0 4px 15px rgba(0,0,0,0.08); margin-bottom: 20px; }
+.history-item { border: 1px solid #dcebe0; border-radius: 10px; padding: 14px; margin-bottom: 12px; background: #fbfdfb; }
+button { border: none; border-radius: 9px; padding: 10px 16px; font-size: 14px; font-weight: bold; cursor: pointer; }
+.btn-danger { background: #fee2e2; color: #991b1b; }
+</style>
+</head>
+<body>
+<header>
+<h1>🌱 Eco Global Route</h1>
+<p>Trip History</p>
+<nav class="nav-bar">
+<a href="/" class="nav-link">🗺️ Route Planner</a>
+<a href="/history" class="nav-link active">📜 History</a>
+</nav>
+</header>
+<div class="container">
+<div class="panel">
+<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
+<h2 style="margin:0;">Saved Trips</h2>
+<button type="button" class="btn-danger" onclick="clearHistory()">Clear History</button>
+</div>
+<div id="historyList"></div>
+</div>
+</div>
+<script>
+const HISTORY_KEY = "eco_trip_history_v1";
+
+function loadHistory() {
+    try {
+        const raw = localStorage.getItem(HISTORY_KEY);
+        const list = raw ? JSON.parse(raw) : [];
+        return Array.isArray(list) ? list : [];
+    } catch (e) {
+        return [];
+    }
+}
+
+function renderHistory() {
+    const box = document.getElementById("historyList");
+    const trips = loadHistory();
+    if (!trips.length) {
+        box.innerHTML = "<p>No trips saved yet. Calculate a route on the Route Planner page to record it here.</p>";
+        return;
+    }
+    box.innerHTML = trips.map(t => `
+        <div class="history-item">
+            <strong>${t.startName} → ${t.endName}</strong><br>
+            <small>${new Date(t.timestamp).toLocaleString()}</small>
+            <p style="margin:8px 0 0;">Distance: <strong>${t.distanceKm} km</strong> • Time: <strong>${formatTime(t.durationMins)}</strong> • CO₂: <strong>${formatCO2(t.co2Grams)}</strong></p>
+        </div>
+    `).join("");
+}
+
+function formatCO2(grams) {
+    if (grams < 1000) return grams.toFixed(1) + " g CO₂";
+    return (grams / 1000).toFixed(2) + " kg CO₂";
+}
+
+function formatTime(minutes) {
+    if (minutes < 60) return Math.round(minutes) + " min";
+    const hours = Math.floor(minutes / 60);
+    const mins = Math.round(minutes % 60);
+    return hours + " hr " + mins + " min";
+}
+
+function clearHistory() {
+    localStorage.removeItem(HISTORY_KEY);
+    renderHistory();
+}
+
+renderHistory();
 </script>
 </body>
 </html>
