@@ -46,7 +46,6 @@ def search_place():
 
     url = "https://api.heigit.org/pelias/v1/autocomplete"
     params = {
-       
         "text": text,
         "size": 5
     }
@@ -244,6 +243,142 @@ def calculate_route():
 
 
 # ============================================================
+# EV CHARGING STATION FINDER (OPENSTREETMAP OVERPASS)
+# ============================================================
+
+@app.route("/api/ev-stations", methods=["POST"])
+def find_ev_stations():
+    data = request.get_json(silent=True) or {}
+    try:
+        lat = float(data.get("lat"))
+        lon = float(data.get("lon"))
+        radius = max(500, min(int(data.get("radius", 5000)), 15000))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Valid latitude and longitude are required."}), 400
+
+    overpass_query = f"""
+    [out:json][timeout:15];
+    (
+      node["amenity"="charging_station"](around:{radius},{lat},{lon});
+      way["amenity"="charging_station"](around:{radius},{lat},{lon});
+    );
+    out center 25;
+    """
+
+    try:
+        resp = requests.post(
+            "https://overpass-api.de/api/interpreter",
+            data={"data": overpass_query},
+            headers={"User-Agent": "EcoGlobalRoute/1.0"},
+            timeout=18
+        )
+        resp.raise_for_status()
+        elements = resp.json().get("elements", [])
+    except Exception as exc:
+        print("EV STATIONS ERROR:", repr(exc))
+        return jsonify({"error": "Could not load nearby EV charging stations right now."}), 502
+
+    stations = []
+    for el in elements:
+        tags = el.get("tags", {})
+        s_lat = el.get("lat") if el.get("lat") is not None else (el.get("center") or {}).get("lat")
+        s_lon = el.get("lon") if el.get("lon") is not None else (el.get("center") or {}).get("lon")
+        if s_lat is None or s_lon is None:
+            continue
+
+        sockets = []
+        for k, v in tags.items():
+            if (
+                k.startswith("socket:")
+                and not k.endswith(":output")
+                and not k.endswith(":current")
+                and not k.endswith(":voltage")
+                and str(v).lower() not in ("no", "0", "false")
+            ):
+                socket_name = k.replace("socket:", "").upper()
+                power = tags.get(f"{k}:output", "")
+                sockets.append(f"{socket_name} ({power})" if power else socket_name)
+
+        stations.append({
+            "name": tags.get("name") or tags.get("operator") or tags.get("brand") or "Public EV Charging Station",
+            "operator": tags.get("operator") or tags.get("brand") or "Independent / Public",
+            "lat": s_lat,
+            "lon": s_lon,
+            "sockets": ", ".join(sockets) if sockets else "Standard AC / DC",
+            "hours": tags.get("opening_hours", "Hours not listed"),
+            "fee": tags.get("fee", "Check on-site")
+        })
+
+    return jsonify({"count": len(stations), "stations": stations})
+
+
+# ============================================================
+# REAL-TIME TRIP COST & CO2 ESTIMATOR
+# ============================================================
+
+@app.route("/api/cost-estimate", methods=["POST"])
+def estimate_trip_cost():
+    data = request.get_json(silent=True) or {}
+    try:
+        distance_km = float(data.get("distance_km", 0))
+        petrol_price = float(data.get("petrol_price", 102.12))
+        ev_home_tariff = float(data.get("ev_home_tariff", 7.0))
+        ev_public_tariff = float(data.get("ev_public_tariff", 20.0))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Invalid numeric values for distance or tariffs."}), 400
+
+    if distance_km <= 0:
+        return jsonify({"error": "Distance must be greater than 0 km."}), 400
+    if petrol_price < 0 or ev_home_tariff < 0 or ev_public_tariff < 0:
+        return jsonify({"error": "Rates cannot be negative."}), 400
+
+    petrol_car_litres = distance_km / 15.0
+    petrol_car_cost = petrol_car_litres * petrol_price
+    petrol_car_co2_kg = distance_km * 0.170
+
+    bike_litres = distance_km / 45.0
+    bike_cost = bike_litres * petrol_price
+    bike_co2_kg = distance_km * 0.072
+
+    ev_kwh = (distance_km / 6.0) * 1.10
+    ev_home_cost = ev_kwh * ev_home_tariff
+    ev_public_cost = ev_kwh * ev_public_tariff
+    ev_co2_kg = ev_kwh * 0.675
+
+    return jsonify({
+        "distance_km": round(distance_km, 2),
+        "modes": [
+            {
+                "mode": "Petrol Car",
+                "cost_inr": round(petrol_car_cost, 2),
+                "co2_kg": round(petrol_car_co2_kg, 2),
+                "detail": f"{petrol_car_litres:.2f} L @ ₹{petrol_price:.2f}/L"
+            },
+            {
+                "mode": "Petrol Motorbike",
+                "cost_inr": round(bike_cost, 2),
+                "co2_kg": round(bike_co2_kg, 2),
+                "detail": f"{bike_litres:.2f} L @ ₹{petrol_price:.2f}/L"
+            },
+            {
+                "mode": "Electric Car (Home Charge)",
+                "cost_inr": round(ev_home_cost, 2),
+                "co2_kg": round(ev_co2_kg, 2),
+                "detail": f"{ev_kwh:.2f} kWh @ ₹{ev_home_tariff:.2f}/kWh"
+            },
+            {
+                "mode": "Electric Car (Public DC)",
+                "cost_inr": round(ev_public_cost, 2),
+                "co2_kg": round(ev_co2_kg, 2),
+                "detail": f"{ev_kwh:.2f} kWh @ ₹{ev_public_tariff:.2f}/kWh"
+            }
+        ],
+        "max_savings_inr": round(max(0.0, petrol_car_cost - ev_home_cost), 2),
+        "co2_saved_vs_car_kg": round(max(0.0, petrol_car_co2_kg - ev_co2_kg), 2)
+    })
+
+
+# ============================================================
 # GEMINI AI TRAVEL ASSISTANT
 # ============================================================
 
@@ -270,7 +405,7 @@ def chat_with_gemini():
         "You are Eco Assistant inside Eco Global Route, a travel and sustainability application. "
         "Give concise, practical, age-appropriate answers about route choices, travel planning, "
         "and environmental awareness. Never invent live traffic, weather, schedules, or charging-station data. "
-        "Explain that emissions are estimates based on simplified factors, not exact measurements; "
+        "Explain that emissions and costs are estimates based on simplified factors, not exact measurements; "
         "distinguish direct tailpipe emissions from lifecycle emissions.\n\n"
         + "\n".join(safe_history) + "\nUSER: " + message
     )
@@ -302,7 +437,7 @@ HTML_PAGE = """
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <style>
-* { box-sizing: border-box; }
+*, *::before, *::after { box-sizing: border-box; }
 body { margin: 0; font-family: Arial, sans-serif; background: #eef7f0; color: #17351f; }
 header { background: #176b35; color: white; text-align: center; padding: 25px; }
 header h1 { margin: 0; font-size: 32px; }
@@ -333,6 +468,20 @@ button { border: none; border-radius: 9px; padding: 13px 20px; font-size: 16px; 
 .card.best { background: #effff2; border-left: 5px solid #0b7a32; }
 .co2 { font-size: 24px; font-weight: bold; margin-top: 15px; }
 .best { color: #176b35; font-weight: bold; }
+.extras-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-top: 20px; }
+.rate-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 12px; }
+.rate-row label { font-size: 13px; margin-bottom: 4px; }
+.rate-row input { padding: 8px; font-size: 14px; }
+.action-row { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.btn-sm { padding: 9px 14px; font-size: 14px; color: white; }
+.btn-green { background: #176b35; }
+.btn-blue { background: #0b6fa4; }
+.cost-table { width: 100%; border-collapse: collapse; font-size: 14px; margin-top: 8px; }
+.cost-table th, .cost-table td { padding: 8px; border-bottom: 1px solid #e2ece5; text-align: left; }
+.cost-table th { background: #eef9f0; }
+.savings-banner { margin-top: 10px; padding: 10px 12px; background: #effff2; border-left: 4px solid #176b35; border-radius: 8px; font-size: 14px; }
+.station-list { margin: 8px 0 0; padding-left: 18px; font-size: 14px; }
+.station-list li { margin-bottom: 6px; }
 .chat-panel { background:#fff; padding:20px; border-radius:15px; box-shadow:0 4px 15px rgba(0,0,0,.08); margin:20px 0; }
 .chat-messages { height:280px; overflow-y:auto; padding:12px; background:#f5faf6; border:1px solid #dcebe0; border-radius:10px; margin:12px 0; }
 .chat-message { max-width:88%; padding:10px 13px; border-radius:12px; margin:8px 0; line-height:1.45; white-space:pre-wrap; overflow-wrap:anywhere; }
@@ -343,7 +492,7 @@ button { border: none; border-radius: 9px; padding: 13px 20px; font-size: 16px; 
 #chatSend { background:#176b35; color:white; }
 .chat-note { color:#64756a; font-size:12px; margin-top:8px; }
 @media(max-width:700px) {
-    .search-grid { grid-template-columns: 1fr; }
+    .search-grid, .extras-grid, .rate-row { grid-template-columns: 1fr; }
     .destination-content { flex-direction: column; }
     .destination img { width: 100%; height: 220px; }
     #map { height: 450px; }
@@ -390,6 +539,45 @@ button { border: none; border-radius: 9px; padding: 13px 20px; font-size: 16px; 
 </div>
 <div id="map"></div>
 <div id="cards" class="cards"></div>
+
+<div class="extras-grid">
+<div class="panel">
+<h2>₹ Real-Time Trip Cost & CO₂ Estimator</h2>
+<p>Adjust fuel and electricity rates to compare estimated trip costs.</p>
+<div class="rate-row">
+<div>
+<label for="petrolRate">Petrol (₹ / L)</label>
+<input id="petrolRate" type="number" step="0.1" min="0" value="102.12">
+</div>
+<div>
+<label for="homeEvRate">Home EV (₹ / kWh)</label>
+<input id="homeEvRate" type="number" step="0.1" min="0" value="7.0">
+</div>
+<div>
+<label for="publicEvRate">DC Fast (₹ / kWh)</label>
+<input id="publicEvRate" type="number" step="0.1" min="0" value="20.0">
+</div>
+</div>
+<div class="action-row">
+<button type="button" class="btn-sm btn-green" onclick="refreshCostEstimate()">Update Cost Estimate</button>
+</div>
+<div id="costEstimatorOutput">Calculate a route to view estimated fuel and charging costs.</div>
+</div>
+
+<div class="panel">
+<h2>🔌 EV Charging Station Finder</h2>
+<p>Find public EV charging stations near your destination on the map.</p>
+<div class="action-row">
+<select id="evRadius" style="padding:9px; border:2px solid #d7e5da; border-radius:9px; font-size:14px;">
+<option value="3000">Within 3 km</option>
+<option value="5000" selected>Within 5 km</option>
+<option value="10000">Within 10 km</option>
+</select>
+<button type="button" class="btn-sm btn-blue" onclick="loadNearbyEVStations()">Search EV Chargers</button>
+</div>
+<div id="evStationsList">Select a destination or calculate a route to search nearby EV chargers.</div>
+</div>
+</div>
 </div>
 <section class="chat-panel">
     <h2>🤖 Eco AI Travel Assistant</h2>
@@ -414,7 +602,10 @@ let endCoords = null;
 let startMarker = null;
 let endMarker = null;
 let routeLines = [];
+let evMarkersLayer = null;
+let lastRouteDistanceKm = 0;
 const chatHistory = [];
+
 async function searchPlace(input, resultsBox, type) {
     const text = input.value.trim();
     if (text.length < 2) {
@@ -542,6 +733,10 @@ async function calculateRoutes() {
             drawRoute(route, index === 0);
         });
         showResults(routes);
+
+        const primaryDistance = routes[0].distance_km;
+        updateCostAndStations(primaryDistance);
+
         const bounds = L.latLngBounds([]);
         routes.forEach(route => {
             if (route.geometry && route.geometry.coordinates) {
@@ -588,6 +783,105 @@ function showResults(routes) {
         cards.appendChild(card);
     });
 }
+function updateCostAndStations(distanceKm) {
+    lastRouteDistanceKm = Number(distanceKm) || 0;
+    if (lastRouteDistanceKm > 0) {
+        refreshCostEstimate();
+    }
+    if (endCoords) {
+        loadNearbyEVStations();
+    }
+}
+async function refreshCostEstimate() {
+    const out = document.getElementById("costEstimatorOutput");
+    if (!lastRouteDistanceKm || lastRouteDistanceKm <= 0) {
+        out.textContent = "Calculate a route first to estimate trip costs.";
+        return;
+    }
+    try {
+        const response = await fetch("/api/cost-estimate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                distance_km: lastRouteDistanceKm,
+                petrol_price: parseFloat(document.getElementById("petrolRate").value) || 0,
+                ev_home_tariff: parseFloat(document.getElementById("homeEvRate").value) || 0,
+                ev_public_tariff: parseFloat(document.getElementById("publicEvRate").value) || 0
+            })
+        });
+        const data = await response.json();
+        if (!response.ok) {
+            out.textContent = data.error || "Could not calculate cost estimate.";
+            return;
+        }
+        const rows = data.modes.map(m => `
+            <tr>
+                <td><strong>${m.mode}</strong><br><small>${m.detail}</small></td>
+                <td><strong>₹${m.cost_inr.toFixed(2)}</strong></td>
+                <td>${m.co2_kg.toFixed(2)} kg</td>
+            </tr>
+        `).join("");
+        out.innerHTML = `
+            <table class="cost-table">
+                <thead><tr><th>Mode</th><th>Est. Cost</th><th>Est. CO₂</th></tr></thead>
+                <tbody>${rows}</tbody>
+            </table>
+            <div class="savings-banner">
+                <strong>Home EV vs. Petrol Car (${data.distance_km} km):</strong>
+                Est. cost difference of <strong>₹${data.max_savings_inr.toFixed(2)}</strong> and tailpipe vs. grid CO₂ delta of <strong>${data.co2_saved_vs_car_kg.toFixed(2)} kg</strong>.
+            </div>
+        `;
+    } catch (err) {
+        console.log(err);
+        out.textContent = "Cost estimator unavailable.";
+    }
+}
+async function loadNearbyEVStations() {
+    const listBox = document.getElementById("evStationsList");
+    if (!endCoords) {
+        listBox.textContent = "Please select a destination first.";
+        return;
+    }
+    const radius = parseInt(document.getElementById("evRadius").value, 10) || 5000;
+    listBox.textContent = "Searching OpenStreetMap for nearby EV charging stations...";
+    try {
+        const response = await fetch("/api/ev-stations", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ lat: endCoords[1], lon: endCoords[0], radius })
+        });
+        const data = await response.json();
+        if (!response.ok) {
+            listBox.textContent = data.error || "Could not load EV charging stations.";
+            return;
+        }
+        if (evMarkersLayer) {
+            map.removeLayer(evMarkersLayer);
+        }
+        evMarkersLayer = L.layerGroup().addTo(map);
+        (data.stations || []).forEach(st => {
+            L.circleMarker([st.lat, st.lon], {
+                radius: 8,
+                color: "#0b6fa4",
+                fillColor: "#38bdf8",
+                fillOpacity: 0.9
+            })
+            .bindPopup(`<strong>🔌 ${st.name}</strong><br>Operator: ${st.operator}<br>Sockets: ${st.sockets}<br>Hours: ${st.hours}`)
+            .addTo(evMarkersLayer);
+        });
+        if (!data.count) {
+            listBox.textContent = `No mapped EV charging stations found within ${(radius / 1000).toFixed(0)} km of destination.`;
+            return;
+        }
+        const items = data.stations.slice(0, 5).map(st =>
+            `<li><strong>${st.name}</strong> — ${st.sockets} <em>(${st.operator})</em></li>`
+        ).join("");
+        listBox.innerHTML = `<strong>Found ${data.count} station(s) (showing top ${Math.min(data.count, 5)}):</strong><ul class="station-list">${items}</ul>`;
+    } catch (err) {
+        console.log(err);
+        listBox.textContent = "Could not fetch EV charging stations.";
+    }
+}
 function formatCO2(grams) {
     if (grams < 1000) return grams.toFixed(1) + " g CO₂";
     return (grams / 1000).toFixed(2) + " kg CO₂";
@@ -610,7 +904,9 @@ function clearRoutes() {
 function clearAll() {
     startCoords = null;
     endCoords = null;
+    lastRouteDistanceKm = 0;
     clearRoutes();
+    if (evMarkersLayer) { map.removeLayer(evMarkersLayer); evMarkersLayer = null; }
     if (startMarker) { map.removeLayer(startMarker); startMarker = null; }
     if (endMarker) { map.removeLayer(endMarker); endMarker = null; }
     document.getElementById("startInput").value = "";
@@ -618,6 +914,8 @@ function clearAll() {
     document.getElementById("startResults").innerHTML = "";
     document.getElementById("endResults").innerHTML = "";
     document.getElementById("cards").innerHTML = "";
+    document.getElementById("costEstimatorOutput").textContent = "Calculate a route to view estimated fuel and charging costs.";
+    document.getElementById("evStationsList").textContent = "Select a destination or calculate a route to search nearby EV chargers.";
     document.getElementById("destination").style.display = "none";
     document.getElementById("status").style.display = "none";
     map.setView([28.6139, 77.2090], 5);
