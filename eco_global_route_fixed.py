@@ -30,8 +30,13 @@ def home():
     return render_template_string(HTML_PAGE)
 
 
+@app.route("/history")
+def history_page():
+    return render_template_string(HISTORY_HTML_PAGE)
+
+
 # ============================================================
-# SEARCH PLACES
+# SEARCH PLACES (PHOTON BY KOMOOT - NO KEY, AUTOCOMPLETE-FRIENDLY)
 # ============================================================
 
 @app.route("/api/search", methods=["GET"])
@@ -41,47 +46,106 @@ def search_place():
     if not text:
         return jsonify({"error": "Please enter a place."}), 400
 
-    if not ORS_API_KEY:
-        return jsonify({"error": "Location search is not configured. Set ORS_API_KEY."}), 503
-
-    url = "https://api.heigit.org/pelias/v1/autocomplete"
+    url = "https://photon.komoot.io/api/"
     params = {
-        "text": text,
-        "size": 5
+        "q": text,
+        "limit": 6,
+        "lang": "en"
     }
     headers = {
-        "Authorization": ORS_API_KEY,
-        "Accept": "application/json"
+        "User-Agent": "EcoGlobalRoute/1.0 (student project)"
     }
 
     try:
-        response = requests.get(url, params=params, headers=headers, timeout=20)
+        response = requests.get(url, params=params, headers=headers, timeout=15)
 
         if response.status_code != 200:
-            print("SEARCH ERROR:", response.status_code, response.text)
+            print("SEARCH ERROR:", response.status_code, response.text[:300])
             return jsonify({
-                "error": f"Place search failed ({response.status_code}). Check terminal for details."
+                "error": f"Place search failed ({response.status_code}). Try again shortly."
             }), 502
 
         data = response.json()
         results = []
+        seen_labels = set()
 
         for feature in data.get("features", []):
-            properties = feature.get("properties", {})
-            geometry = feature.get("geometry", {})
-            coordinates = geometry.get("coordinates")
+            props = feature.get("properties", {})
+            geom = feature.get("geometry", {})
+            coords = geom.get("coordinates")
 
-            if coordinates:
-                results.append({
-                    "name": properties.get("label", "Unknown location"),
-                    "coordinates": coordinates
-                })
+            if not coords or len(coords) < 2:
+                continue
 
-        return jsonify(results)
+            name = props.get("name") or props.get("city") or props.get("state") or "Unknown location"
+            region_parts = [
+                props.get("city") if props.get("city") != name else None,
+                props.get("state"),
+                props.get("country")
+            ]
+            details = ", ".join(p for p in region_parts if p)
+            label = f"{name}, {details}" if details else name
+
+            if label in seen_labels:
+                continue
+            seen_labels.add(label)
+
+            results.append({
+                "name": label,
+                "coordinates": [float(coords[0]), float(coords[1])]
+            })
+
+        return jsonify(results[:5])
 
     except Exception as e:
         print("SEARCH EXCEPTION:", repr(e))
         return jsonify({"error": "Could not search for this place."}), 500
+
+
+# ============================================================
+# REVERSE GEOCODE LIVE LOCATION (PHOTON)
+# ============================================================
+
+@app.route("/api/reverse-geocode", methods=["GET"])
+def reverse_geocode():
+    try:
+        lat = float(request.args.get("lat"))
+        lon = float(request.args.get("lon"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Valid lat and lon are required."}), 400
+
+    url = "https://photon.komoot.io/reverse"
+    params = {"lat": lat, "lon": lon, "limit": 1, "lang": "en"}
+    headers = {"User-Agent": "EcoGlobalRoute/1.0 (student project)"}
+
+    try:
+        resp = requests.get(url, params=params, headers=headers, timeout=15)
+        if resp.status_code != 200:
+            return jsonify({"name": f"{lat:.4f}, {lon:.4f}", "coordinates": [lon, lat]})
+
+        features = resp.json().get("features", [])
+        if not features:
+            return jsonify({"name": f"{lat:.4f}, {lon:.4f}", "coordinates": [lon, lat]})
+
+        props = features[0].get("properties", {})
+        name = (
+            props.get("name")
+            or props.get("street")
+            or props.get("district")
+            or props.get("city")
+            or "Current Location"
+        )
+        extra = ", ".join(p for p in [
+            props.get("city") if props.get("city") != name else None,
+            props.get("state"),
+            props.get("country")
+        ] if p)
+        label = f"{name}, {extra}" if extra else name
+
+        return jsonify({"name": label, "coordinates": [lon, lat]})
+    except Exception as e:
+        print("REVERSE GEOCODE ERROR:", repr(e))
+        return jsonify({"name": f"{lat:.4f}, {lon:.4f}", "coordinates": [lon, lat]})
 
 
 # ============================================================
@@ -90,41 +154,110 @@ def search_place():
 
 @app.route("/api/destination", methods=["GET"])
 def destination_info():
-    place = request.args.get("place", "").strip()
+    raw_place = request.args.get("place", "").strip()
 
-    if not place:
+    if not raw_place:
         return jsonify({"found": False, "message": "No destination provided."}), 400
 
+    parts = [p.strip() for p in raw_place.split(",") if p.strip()]
+    short_place = parts[0] if parts else raw_place
+
+    region_map = {
+        "ut": "Uttarakhand",
+        "up": "Uttar Pradesh",
+        "hp": "Himachal Pradesh",
+        "rj": "Rajasthan",
+        "mp": "Madhya Pradesh",
+        "mh": "Maharashtra",
+        "dl": "Delhi",
+        "uk": "Uttarakhand",
+    }
+    expanded_parts = [region_map.get(p.lower(), p) for p in parts[1:]]
+    context_str = " ".join(expanded_parts)
+
+    queries_to_try = []
+    if short_place.lower() == "hardwar":
+        queries_to_try.append("Haridwar city Uttarakhand India")
+    if context_str:
+        queries_to_try.append(f"{short_place} {context_str}")
+    queries_to_try.append(f"{short_place} city")
+    queries_to_try.append(short_place)
+
+    non_place_tags = ("(video game)", "(film)", "(album)", "(song)", "(band)", "(disambiguation)", "disambiguation")
+    place_hints = ("city", "town", "district", "uttarakhand", "india", "haridwar", "hardwar", "ganges", "ganga")
+
+    headers = {"User-Agent": "EcoGlobalRoute/1.0 (student project)"}
+
     try:
-        headers = {"User-Agent": "EcoGlobalRoute/1.0"}
-        search_url = "https://en.wikipedia.org/w/api.php"
-        search_params = {
-            "action": "query",
-            "list": "search",
-            "srsearch": place,
-            "format": "json",
-            "utf8": 1,
-            "srlimit": 1
-        }
-
-        search_response = requests.get(search_url, params=search_params, headers=headers, timeout=15)
-        if search_response.status_code != 200:
-            return jsonify({"found": False, "message": "Could not search for destination information."})
-
-        search_data = search_response.json()
-        search_results = search_data.get("query", {}).get("search", [])
+        search_results = []
+        for q in queries_to_try:
+            resp = requests.get(
+                "https://en.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": q,
+                    "format": "json",
+                    "utf8": 1,
+                    "srlimit": 6,
+                },
+                headers=headers,
+                timeout=15,
+            )
+            if resp.status_code == 200:
+                items = resp.json().get("query", {}).get("search", [])
+                if items:
+                    search_results = items
+                    break
 
         if not search_results:
             return jsonify({"found": False, "message": "No information found for this destination."})
 
-        title = search_results[0]["title"]
-        summary_url = "https://en.wikipedia.org/api/rest_v1/page/summary/" + title.replace(" ", "_")
+        best_title = None
+        best_score = -999
+        for item in search_results:
+            title_c = item.get("title", "")
+            snippet_c = item.get("snippet", "").lower()
+            t_lower = title_c.lower()
+            score = 0
 
+            if any(tag in t_lower for tag in non_place_tags):
+                score -= 100
+            if short_place.lower() in t_lower or "haridwar" in t_lower:
+                score += 25
+            if any(hint in t_lower or hint in snippet_c for hint in place_hints):
+                score += 20
+
+            if score > best_score:
+                best_score = score
+                best_title = title_c
+
+        chosen_title = best_title or search_results[0]["title"]
+
+        summary_url = (
+            "https://en.wikipedia.org/api/rest_v1/page/summary/"
+            + requests.utils.quote(chosen_title.replace(" ", "_"))
+        )
         summary_response = requests.get(summary_url, headers=headers, timeout=15)
         if summary_response.status_code != 200:
             return jsonify({"found": False, "message": "Destination information is unavailable."})
 
         data = summary_response.json()
+
+        if data.get("type") == "disambiguation" or any(tag in (data.get("title") or "").lower() for tag in non_place_tags):
+            for item in search_results:
+                alt_title = item.get("title", "")
+                if alt_title and alt_title != chosen_title and not any(tag in alt_title.lower() for tag in non_place_tags):
+                    alt_url = (
+                        "https://en.wikipedia.org/api/rest_v1/page/summary/"
+                        + requests.utils.quote(alt_title.replace(" ", "_"))
+                    )
+                    alt_resp = requests.get(alt_url, headers=headers, timeout=15)
+                    if alt_resp.status_code == 200 and alt_resp.json().get("type") != "disambiguation":
+                        data = alt_resp.json()
+                        chosen_title = data.get("title", alt_title)
+                        break
+
         description = data.get("extract", "No description available.")
         image = data["thumbnail"].get("source") if data.get("thumbnail") else None
         wikipedia_url = (
@@ -135,10 +268,10 @@ def destination_info():
 
         return jsonify({
             "found": True,
-            "title": data.get("title", title),
+            "title": data.get("title", chosen_title),
             "description": description,
             "image": image,
-            "url": wikipedia_url
+            "url": wikipedia_url,
         })
 
     except Exception as e:
@@ -424,7 +557,7 @@ def chat_with_gemini():
 
 
 # ============================================================
-# WEBSITE
+# WEBSITE - MAIN PLANNER PAGE
 # ============================================================
 
 HTML_PAGE = """
@@ -439,16 +572,24 @@ HTML_PAGE = """
 <style>
 *, *::before, *::after { box-sizing: border-box; }
 body { margin: 0; font-family: Arial, sans-serif; background: #eef7f0; color: #17351f; }
-header { background: #176b35; color: white; text-align: center; padding: 25px; }
+header { background: #176b35; color: white; text-align: center; padding: 22px 20px 18px; }
 header h1 { margin: 0; font-size: 32px; }
 header p { margin: 8px 0 0; }
+.nav-bar { display: flex; justify-content: center; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
+.nav-link { text-decoration: none; color: white; background: rgba(255,255,255,0.16); padding: 8px 16px; border-radius: 999px; font-weight: bold; font-size: 14px; }
+.nav-link:hover { background: rgba(255,255,255,0.28); }
+.nav-link.active { background: white; color: #176b35; }
 .container { max-width: 1200px; margin: auto; padding: 20px; }
 .panel { background: white; padding: 20px; border-radius: 15px; box-shadow: 0 4px 15px rgba(0,0,0,0.08); margin-bottom: 20px; }
 .search-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 15px; }
 .search-box { position: relative; }
+.start-label-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 7px; gap: 8px; }
+.start-label-row label { margin: 0; }
+.loc-btn { padding: 4px 10px; font-size: 12px; background: #e6f4ea; color: #176b35; border-radius: 6px; }
+.loc-btn:hover { background: #d4ecdc; }
 label { display: block; font-weight: bold; margin-bottom: 7px; }
 input { width: 100%; padding: 13px; border: 2px solid #d7e5da; border-radius: 9px; font-size: 16px; }
-.search-results { position: absolute; top: 70px; left: 0; width: 100%; background: white; z-index: 3000; box-shadow: 0 5px 15px rgba(0,0,0,0.15); border-radius: 8px; overflow: hidden; }
+.search-results { position: absolute; top: 76px; left: 0; width: 100%; background: white; z-index: 3000; box-shadow: 0 5px 15px rgba(0,0,0,0.15); border-radius: 8px; overflow: hidden; }
 .result { padding: 12px; cursor: pointer; border-bottom: 1px solid #eee; }
 .result:hover { background: #edf8ef; }
 button { border: none; border-radius: 9px; padding: 13px 20px; font-size: 16px; font-weight: bold; cursor: pointer; }
@@ -503,17 +644,24 @@ button { border: none; border-radius: 9px; padding: 13px 20px; font-size: 16px; 
 <header>
 <h1>🌱 Eco Global Route</h1>
 <p>Carbon Detector & Eco-Friendly Route Planner</p>
+<nav class="nav-bar">
+<a href="/" class="nav-link active">🗺️ Route Planner</a>
+<a href="/history" class="nav-link">📜 Trip History & Carbon Audit (<span id="navHistoryCount">0</span>)</a>
+</nav>
 </header>
 <div class="container">
 <div class="panel">
 <div class="search-grid">
 <div class="search-box">
-<label>Starting Point</label>
+<div class="start-label-row">
+<label for="startInput">Starting Point</label>
+<button type="button" class="loc-btn" onclick="useCurrentLocation(true)">📍 Use My Location</button>
+</div>
 <input id="startInput" placeholder="Search starting location..." autocomplete="off">
 <div id="startResults" class="search-results"></div>
 </div>
 <div class="search-box">
-<label>Destination</label>
+<label for="endInput">Destination</label>
 <input id="endInput" placeholder="Search destination..." autocomplete="off">
 <div id="endResults" class="search-results"></div>
 </div>
@@ -592,6 +740,59 @@ button { border: none; border-radius: 9px; padding: 13px 20px; font-size: 16px; 
     <div class="chat-note">AI responses can be inaccurate. Verify important travel information independently.</div>
 </section>
 <script>
+const HISTORY_STORAGE_KEY = "eco_trip_history_v1";
+
+function getTripHistory() {
+    try {
+        const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+        return [];
+    }
+}
+
+function updateNavHistoryBadge() {
+    const badge = document.getElementById("navHistoryCount");
+    if (badge) badge.textContent = getTripHistory().length;
+}
+
+function saveTripToHistory(routes, costData) {
+    const startName = document.getElementById("startInput").value.trim() || "Selected Start";
+    const endName = document.getElementById("endInput").value.trim() || "Selected Destination";
+    const carRoute = routes.find(r => r.mode === "driving-car") || routes[0];
+    const bikeRoute = routes.find(r => r.mode === "cycling-regular");
+    const walkRoute = routes.find(r => r.mode === "foot-walking");
+
+    const petrolRate = parseFloat(document.getElementById("petrolRate").value) || 102.12;
+    const homeEvRate = parseFloat(document.getElementById("homeEvRate").value) || 7.0;
+    const publicEvRate = parseFloat(document.getElementById("publicEvRate").value) || 20.0;
+
+    const entry = {
+        id: Date.now(),
+        timestamp: new Date().toISOString(),
+        startName,
+        endName,
+        startCoords,
+        endCoords,
+        distanceKm: carRoute.distance_km,
+        durationMins: carRoute.duration_mins,
+        carCo2Grams: carRoute.co2_g,
+        bikeDurationMins: bikeRoute ? bikeRoute.duration_mins : null,
+        walkDurationMins: walkRoute ? walkRoute.duration_mins : null,
+        petrolPriceThatDay: petrolRate,
+        homeEvRateThatDay: homeEvRate,
+        publicEvRateThatDay: publicEvRate,
+        costBreakdown: costData || null
+    };
+
+    const existing = getTripHistory();
+    existing.unshift(entry);
+    if (existing.length > 50) existing.length = 50;
+    localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(existing));
+    updateNavHistoryBadge();
+}
+
 const map = L.map("map").setView([28.6139, 77.2090], 5);
 L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
     maxZoom: 19,
@@ -604,6 +805,7 @@ let endMarker = null;
 let routeLines = [];
 let evMarkersLayer = null;
 let lastRouteDistanceKm = 0;
+let lastCalculatedRoutes = [];
 const chatHistory = [];
 
 async function searchPlace(input, resultsBox, type) {
@@ -656,6 +858,53 @@ async function searchPlace(input, resultsBox, type) {
         console.log(error);
     }
 }
+
+async function useCurrentLocation(showAlerts = false) {
+    if (!navigator.geolocation) {
+        if (showAlerts) showStatus("Geolocation is not supported by your browser.");
+        return;
+    }
+
+    if (showAlerts) showStatus("Requesting your current location...");
+
+    navigator.geolocation.getCurrentPosition(
+        async (position) => {
+            const lat = position.coords.latitude;
+            const lon = position.coords.longitude;
+            const coords = [lon, lat];
+
+            startCoords = coords;
+            if (startMarker) map.removeLayer(startMarker);
+            startMarker = L.marker([lat, lon]).addTo(map).bindPopup("Starting Point (Current Location)");
+            map.setView([lat, lon], 12);
+
+            document.getElementById("startInput").value = `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
+
+            try {
+                const res = await fetch(`/api/reverse-geocode?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`);
+                const data = await res.json();
+                if (res.ok && data.name) {
+                    document.getElementById("startInput").value = data.name;
+                }
+            } catch (err) {
+                console.log(err);
+            }
+
+            if (showAlerts) showStatus("Starting point set to your current location!");
+        },
+        (error) => {
+            if (showAlerts) {
+                if (error.code === error.PERMISSION_DENIED) {
+                    showStatus("Location permission was denied. You can still type your starting point manually.");
+                } else {
+                    showStatus("Could not fetch your current location.");
+                }
+            }
+        },
+        { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
+    );
+}
+
 let startTimer;
 let endTimer;
 document.getElementById("startInput").addEventListener("input", function() {
@@ -729,13 +978,15 @@ async function calculateRoutes() {
         if (!routes.length) {
             throw new Error("No route was found.");
         }
+        lastCalculatedRoutes = routes;
         routes.forEach((route, index) => {
             drawRoute(route, index === 0);
         });
         showResults(routes);
 
-        const primaryDistance = routes[0].distance_km;
-        updateCostAndStations(primaryDistance);
+        const carRoute = routes.find(r => r.mode === "driving-car") || routes[0];
+        const costData = await updateCostAndStations(carRoute.distance_km);
+        saveTripToHistory(routes, costData);
 
         const bounds = L.latLngBounds([]);
         routes.forEach(route => {
@@ -748,7 +999,7 @@ async function calculateRoutes() {
         if (bounds.isValid()) {
             map.fitBounds(bounds, { padding: [30, 30] });
         }
-        showStatus("Routes calculated successfully!");
+        showStatus("Routes calculated and saved to Trip History!");
     } catch(error) {
         showStatus(error.message);
     }
@@ -783,20 +1034,22 @@ function showResults(routes) {
         cards.appendChild(card);
     });
 }
-function updateCostAndStations(distanceKm) {
+async function updateCostAndStations(distanceKm) {
     lastRouteDistanceKm = Number(distanceKm) || 0;
+    let costData = null;
     if (lastRouteDistanceKm > 0) {
-        refreshCostEstimate();
+        costData = await refreshCostEstimate();
     }
     if (endCoords) {
         loadNearbyEVStations();
     }
+    return costData;
 }
 async function refreshCostEstimate() {
     const out = document.getElementById("costEstimatorOutput");
     if (!lastRouteDistanceKm || lastRouteDistanceKm <= 0) {
         out.textContent = "Calculate a route first to estimate trip costs.";
-        return;
+        return null;
     }
     try {
         const response = await fetch("/api/cost-estimate", {
@@ -812,7 +1065,7 @@ async function refreshCostEstimate() {
         const data = await response.json();
         if (!response.ok) {
             out.textContent = data.error || "Could not calculate cost estimate.";
-            return;
+            return null;
         }
         const rows = data.modes.map(m => `
             <tr>
@@ -831,9 +1084,11 @@ async function refreshCostEstimate() {
                 Est. cost difference of <strong>₹${data.max_savings_inr.toFixed(2)}</strong> and tailpipe vs. grid CO₂ delta of <strong>${data.co2_saved_vs_car_kg.toFixed(2)} kg</strong>.
             </div>
         `;
+        return data;
     } catch (err) {
         console.log(err);
         out.textContent = "Cost estimator unavailable.";
+        return null;
     }
 }
 async function loadNearbyEVStations() {
@@ -905,6 +1160,7 @@ function clearAll() {
     startCoords = null;
     endCoords = null;
     lastRouteDistanceKm = 0;
+    lastCalculatedRoutes = [];
     clearRoutes();
     if (evMarkersLayer) { map.removeLayer(evMarkersLayer); evMarkersLayer = null; }
     if (startMarker) { map.removeLayer(startMarker); startMarker = null; }
@@ -965,6 +1221,378 @@ async function sendChatMessage() {
 }
 chatSend.addEventListener("click", sendChatMessage);
 chatInput.addEventListener("keydown", event => { if (event.key === "Enter") sendChatMessage(); });
+updateNavHistoryBadge();
+useCurrentLocation(false);
+</script>
+</body>
+</html>
+"""
+
+
+# ============================================================
+# WEBSITE - TRIP HISTORY & CARBON AUDIT PAGE (/history)
+# ============================================================
+
+HISTORY_HTML_PAGE = """
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Trip History & Carbon Audit - Eco Global Route</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; font-family: Arial, sans-serif; background: #eef7f0; color: #17351f; }
+header { background: #176b35; color: white; text-align: center; padding: 22px 20px 18px; }
+header h1 { margin: 0; font-size: 32px; }
+header p { margin: 8px 0 0; }
+.nav-bar { display: flex; justify-content: center; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
+.nav-link { text-decoration: none; color: white; background: rgba(255,255,255,0.16); padding: 8px 16px; border-radius: 999px; font-weight: bold; font-size: 14px; }
+.nav-link:hover { background: rgba(255,255,255,0.28); }
+.nav-link.active { background: white; color: #176b35; }
+.container { max-width: 1150px; margin: auto; padding: 20px; }
+.panel { background: white; padding: 22px; border-radius: 15px; box-shadow: 0 4px 15px rgba(0,0,0,0.08); margin-bottom: 20px; }
+.stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 15px; margin-bottom: 20px; }
+.stat-card { background: white; padding: 18px; border-radius: 14px; box-shadow: 0 4px 15px rgba(0,0,0,0.07); border-top: 5px solid #176b35; }
+.stat-card .label { font-size: 13px; color: #4b6352; font-weight: bold; text-transform: uppercase; }
+.stat-card .val { font-size: 26px; font-weight: bold; margin-top: 6px; color: #17351f; }
+.toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
+.rate-compare-box { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; background: #f2faf4; padding: 10px 14px; border-radius: 10px; border: 1px solid #cde4d3; }
+.rate-compare-box input { width: 95px; padding: 7px 10px; border: 2px solid #c6dfd0; border-radius: 8px; font-size: 14px; font-weight: bold; }
+button { border: none; border-radius: 9px; padding: 10px 16px; font-size: 14px; font-weight: bold; cursor: pointer; }
+.btn-green { background: #176b35; color: white; }
+.btn-outline { background: #e2e9e4; color: #17351f; }
+.btn-danger { background: #fee2e2; color: #991b1b; }
+.spotlight { border-left: 6px solid #0b7a32; background: linear-gradient(180deg, #ffffff 0%, #f4fbf6 100%); }
+.route-title { font-size: 22px; font-weight: bold; color: #176b35; margin: 4px 0 8px; }
+.meta-pills { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
+.pill { background: #e6f4ea; color: #14532d; padding: 7px 12px; border-radius: 999px; font-size: 13px; font-weight: bold; }
+.audit-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 14px; }
+.audit-box { background: white; border: 1px solid #d8eadc; border-radius: 12px; padding: 15px; }
+.audit-box h3 { margin: 0 0 10px; font-size: 16px; color: #176b35; }
+.action-item { padding: 10px; border-radius: 8px; background: #f7fcf8; border-left: 4px solid #2d9b52; margin-bottom: 8px; font-size: 14px; line-height: 1.45; }
+.action-item.best-choice { background: #effff2; border-left-color: #0b7a32; }
+.history-card { border: 1px solid #dcebe0; border-radius: 12px; padding: 16px; margin-bottom: 12px; background: #fbfdfb; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+.history-card.selected { border: 2px solid #176b35; background: #f1faf3; }
+.empty-state { text-align: center; padding: 45px 20px; }
+@media(max-width:750px) {
+    .audit-grid { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<header>
+<h1>🌱 Eco Global Route</h1>
+<p>Trip History & Personal Carbon Audit</p>
+<nav class="nav-bar">
+<a href="/" class="nav-link">🗺️ Route Planner</a>
+<a href="/history" class="nav-link active">📜 Trip History & Carbon Audit</a>
+</nav>
+</header>
+
+<div class="container">
+<div class="toolbar panel">
+<div class="rate-compare-box">
+<label for="todayPetrolInput"><strong>Today's Petrol Price (₹/L):</strong></label>
+<input id="todayPetrolInput" type="number" step="0.01" min="0" value="102.12">
+<button type="button" class="btn-green" onclick="renderHistoryPage()">Compare vs. Today</button>
+</div>
+<div style="display:flex; gap:8px; flex-wrap:wrap;">
+<button type="button" class="btn-outline" onclick="exportHistoryCSV()">⬇️ Export CSV Report</button>
+<button type="button" class="btn-danger" onclick="clearTripHistory()">🗑️ Clear History</button>
+</div>
+</div>
+
+<div id="summaryStats" class="stats-grid"></div>
+<div id="lastTripSpotlight"></div>
+<div id="allTripsSection"></div>
+</div>
+
+<script>
+const HISTORY_STORAGE_KEY = "eco_trip_history_v1";
+let selectedTripIndex = 0;
+
+function getTripHistory() {
+    try {
+        const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+        return [];
+    }
+}
+
+function formatTime(minutes) {
+    if (minutes === null || minutes === undefined) return "N/A";
+    if (minutes < 60) return Math.round(minutes) + " min";
+    const hours = Math.floor(minutes / 60);
+    const mins = Math.round(minutes % 60);
+    return hours + " hr " + mins + " min";
+}
+
+function formatCO2(grams) {
+    if (grams < 1000) return grams.toFixed(1) + " g CO₂";
+    return (grams / 1000).toFixed(2) + " kg CO₂";
+}
+
+function formatDate(isoString) {
+    try {
+        const d = new Date(isoString);
+        return d.toLocaleString(undefined, {
+            year: "numeric", month: "short", day: "numeric",
+            hour: "2-digit", minute: "2-digit"
+        });
+    } catch (e) {
+        return isoString;
+    }
+}
+
+function computeTripAudit(trip, todayPetrolRate) {
+    const dist = Number(trip.distanceKm) || 0;
+    const carCo2Kg = (Number(trip.carCo2Grams) || (dist * 170)) / 1000;
+    const thatDayPetrol = Number(trip.petrolPriceThatDay) || 102.12;
+    const homeEvRate = Number(trip.homeEvRateThatDay) || 7.0;
+    const publicEvRate = Number(trip.publicEvRateThatDay) || 20.0;
+
+    const litresUsed = dist / 15.0;
+    const costThatDay = litresUsed * thatDayPetrol;
+    const costToday = litresUsed * todayPetrolRate;
+    const priceDiffPerL = todayPetrolRate - thatDayPetrol;
+    const tripCostDiff = costToday - costThatDay;
+
+    // Alternative emission & cost scenarios
+    const evKwh = (dist / 6.0) * 1.10;
+    const evCo2Kg = evKwh * 0.675; // India grid emission factor
+    const evHomeCost = evKwh * homeEvRate;
+    const evPublicCost = evKwh * publicEvRate;
+
+    const bikeCo2Kg = dist * 0.072;
+    const bikeCostThatDay = (dist / 45.0) * thatDayPetrol;
+
+    const actions = [];
+
+    if (dist <= 5) {
+        actions.push({
+            best: true,
+            title: "Walk or Bicycle (0 g Direct Tailpipe CO₂)",
+            desc: `Because this trip was only ${dist.toFixed(1)} km, walking or cycling would have avoided 100% of direct tailpipe emissions (${carCo2Kg.toFixed(2)} kg CO₂) and saved ₹${costThatDay.toFixed(2)} in fuel.`
+        });
+    } else if (dist <= 20) {
+        actions.push({
+            best: true,
+            title: "Bicycle or E-Cycle Commute",
+            desc: `At ${dist.toFixed(1)} km${trip.bikeDurationMins ? " (~" + formatTime(trip.bikeDurationMins) + ")" : ""}, cycling would have eliminated ${carCo2Kg.toFixed(2)} kg of tailpipe CO₂ and saved ₹${costThatDay.toFixed(2)}.`
+        });
+    } else {
+        actions.push({
+            best: true,
+            title: "Electric Vehicle (Home-Charged) or Intercity Train/Bus",
+            desc: `For a ${dist.toFixed(1)} km highway/intercity trip, driving a home-charged EV would have cut CO₂ from ${carCo2Kg.toFixed(2)} kg down to ${evCo2Kg.toFixed(2)} kg (saving ${(carCo2Kg - evCo2Kg).toFixed(2)} kg CO₂) and lowered energy cost from ₹${costThatDay.toFixed(2)} to ₹${evHomeCost.toFixed(2)} (saving ₹${(costThatDay - evHomeCost).toFixed(2)}).`
+        });
+    }
+
+    actions.push({
+        best: false,
+        title: "Public DC Fast-Charged EV",
+        desc: `Charging at a public DC fast charger (₹${publicEvRate.toFixed(2)}/kWh) would have cost ₹${evPublicCost.toFixed(2)} vs. ₹${costThatDay.toFixed(2)} in petrol, while still cutting emissions by ${(carCo2Kg - evCo2Kg).toFixed(2)} kg CO₂.`
+    });
+
+    actions.push({
+        best: false,
+        title: "Carpooling (3 Passengers) or Two-Wheeler",
+        desc: `Sharing the car with 2 co-travelers cuts per-person emissions by ~67% (to ${(carCo2Kg / 3).toFixed(2)} kg CO₂/person). A solo motorbike would have emitted ${bikeCo2Kg.toFixed(2)} kg CO₂ at a fuel cost of ₹${bikeCostThatDay.toFixed(2)}.`
+    });
+
+    return {
+        dist,
+        carCo2Kg,
+        litresUsed,
+        thatDayPetrol,
+        todayPetrolRate,
+        costThatDay,
+        costToday,
+        priceDiffPerL,
+        tripCostDiff,
+        evCo2Kg,
+        evHomeCost,
+        actions
+    };
+}
+
+function renderHistoryPage() {
+    const trips = getTripHistory();
+    const todayRate = parseFloat(document.getElementById("todayPetrolInput").value) || 102.12;
+    const statsEl = document.getElementById("summaryStats");
+    const spotlightEl = document.getElementById("lastTripSpotlight");
+    const listEl = document.getElementById("allTripsSection");
+
+    if (!trips.length) {
+        statsEl.innerHTML = "";
+        spotlightEl.innerHTML = `
+            <div class="panel empty-state">
+                <h2>No Trips Recorded Yet</h2>
+                <p>Plan and calculate a route on the <strong>Route Planner</strong> page—your trip details, fuel prices, duration, and carbon audit will automatically appear here.</p>
+                <a href="/" style="display:inline-block; margin-top:10px; padding:12px 20px; background:#176b35; color:white; text-decoration:none; border-radius:9px; font-weight:bold;">Go to Route Planner</a>
+            </div>
+        `;
+        listEl.innerHTML = "";
+        return;
+    }
+
+    if (selectedTripIndex >= trips.length) selectedTripIndex = 0;
+
+    // Aggregate stats across all trips
+    let totalKm = 0;
+    let totalCarCo2Kg = 0;
+    let totalPotentialEvCo2SavedKg = 0;
+    let totalPotentialRupeesSaved = 0;
+
+    trips.forEach(t => {
+        const a = computeTripAudit(t, todayRate);
+        totalKm += a.dist;
+        totalCarCo2Kg += a.carCo2Kg;
+        totalPotentialEvCo2SavedKg += Math.max(0, a.carCo2Kg - a.evCo2Kg);
+        totalPotentialRupeesSaved += Math.max(0, a.costThatDay - a.evHomeCost);
+    });
+
+    statsEl.innerHTML = `
+        <div class="stat-card"><div class="label">Total Logged Trips</div><div class="val">${trips.length}</div></div>
+        <div class="stat-card"><div class="label">Total Distance Tracked</div><div class="val">${totalKm.toFixed(1)} km</div></div>
+        <div class="stat-card"><div class="label">Car Baseline CO₂</div><div class="val">${totalCarCo2Kg.toFixed(2)} kg</div></div>
+        <div class="stat-card"><div class="label">Max EV CO₂ Avoidable</div><div class="val" style="color:#176b35;">${totalPotentialEvCo2SavedKg.toFixed(2)} kg</div></div>
+    `;
+
+    // Spotlight on Last Trip (or selected trip)
+    const trip = trips[selectedTripIndex];
+    const audit = computeTripAudit(trip, todayRate);
+
+    let fuelComparisonText = "";
+    if (Math.abs(audit.priceDiffPerL) < 0.01) {
+        fuelComparisonText = `Petrol was <strong>₹${audit.thatDayPetrol.toFixed(2)}/L</strong> on that day—the <strong>exact same</strong> as today's rate (₹${audit.todayPetrolRate.toFixed(2)}/L), keeping the petrol trip cost unchanged at <strong>₹${audit.costThatDay.toFixed(2)}</strong>.`;
+    } else if (audit.priceDiffPerL > 0) {
+        fuelComparisonText = `Petrol was <strong>₹${audit.thatDayPetrol.toFixed(2)}/L</strong> on that day vs. <strong>₹${audit.todayPetrolRate.toFixed(2)}/L</strong> today (+₹${audit.priceDiffPerL.toFixed(2)}/L higher today). Taking this same petrol trip today would cost <strong>₹${audit.costToday.toFixed(2)}</strong> instead of <strong>₹${audit.costThatDay.toFixed(2)}</strong> (<strong>₹${audit.tripCostDiff.toFixed(2)} more</strong>).`;
+    } else {
+        fuelComparisonText = `Petrol was <strong>₹${audit.thatDayPetrol.toFixed(2)}/L</strong> on that day vs. <strong>₹${audit.todayPetrolRate.toFixed(2)}/L</strong> today (-₹${Math.abs(audit.priceDiffPerL).toFixed(2)}/L lower today). Taking this same petrol trip today would cost <strong>₹${audit.costToday.toFixed(2)}</strong> instead of <strong>₹${audit.costThatDay.toFixed(2)}</strong> (<strong>₹${Math.abs(audit.tripCostDiff).toFixed(2)} less</strong>).`;
+    }
+
+    const actionsHtml = audit.actions.map(act => `
+        <div class="action-item ${act.best ? 'best-choice' : ''}">
+            <strong>${act.best ? '🌟 Best Action: ' : '• '}${act.title}</strong><br>
+            ${act.desc}
+        </div>
+    `).join("");
+
+    spotlightEl.innerHTML = `
+        <div class="panel spotlight">
+            <div style="font-size:13px; font-weight:bold; color:#176b35; text-transform:uppercase;">
+                ${selectedTripIndex === 0 ? "🕒 Most Recent Trip Audit" : "🔍 Selected Past Trip Audit"} • ${formatDate(trip.timestamp)}
+            </div>
+            <div class="route-title">${trip.startName} → ${trip.endName}</div>
+            <div class="meta-pills">
+                <span class="pill">📏 Distance: ${audit.dist.toFixed(2)} km</span>
+                <span class="pill">⏱️ Car Duration: ${formatTime(trip.durationMins)}</span>
+                ${trip.bikeDurationMins ? `<span class="pill">🚲 Bike Duration: ${formatTime(trip.bikeDurationMins)}</span>` : ""}
+                <span class="pill">💨 Car CO₂ Emitted: ${formatCO2(trip.carCo2Grams)}</span>
+                <span class="pill">⛽ Fuel Used (~15 km/L): ${audit.litresUsed.toFixed(2)} L</span>
+            </div>
+
+            <div class="audit-grid">
+                <div class="audit-box">
+                    <h3>⛽ Fuel Price & Trip Cost Comparison (Then vs. Today)</h3>
+                    <p style="font-size:14px; line-height:1.55;">${fuelComparisonText}</p>
+                    <ul style="font-size:14px; line-height:1.6; padding-left:18px; margin:8px 0 0;">
+                        <li><strong>Cost on Trip Date:</strong> ₹${audit.costThatDay.toFixed(2)} (@ ₹${audit.thatDayPetrol.toFixed(2)}/L)</li>
+                        <li><strong>Cost at Today's Rate:</strong> ₹${audit.costToday.toFixed(2)} (@ ₹${audit.todayPetrolRate.toFixed(2)}/L)</li>
+                        <li><strong>Home-Charged EV Equivalent:</strong> ₹${audit.evHomeCost.toFixed(2)} (Saves ₹${Math.max(0, audit.costThatDay - audit.evHomeCost).toFixed(2)})</li>
+                    </ul>
+                </div>
+
+                <div class="audit-box">
+                    <h3>🌱 Actions That Could Have Avoided the Most CO₂</h3>
+                    ${actionsHtml}
+                </div>
+            </div>
+        </div>
+    `;
+
+    const cardsHtml = trips.map((t, idx) => `
+        <div class="history-card ${idx === selectedTripIndex ? 'selected' : ''}">
+            <div>
+                <div style="font-size:12px; color:#526b59;">${formatDate(t.timestamp)} ${idx === 0 ? "• Latest" : ""}</div>
+                <div style="font-size:17px; font-weight:bold; margin:3px 0;">${t.startName} → ${t.endName}</div>
+                <div style="font-size:13px; color:#334e3b;">
+                    ${Number(t.distanceKm).toFixed(2)} km • ${formatTime(t.durationMins)} • ${formatCO2(t.carCo2Grams)} • Petrol that day: ₹${Number(t.petrolPriceThatDay).toFixed(2)}/L
+                </div>
+            </div>
+            <div style="display:flex; gap:8px;">
+                <button type="button" class="btn-green" onclick="selectTrip(${idx})">Inspect Audit</button>
+            </div>
+        </div>
+    `).join("");
+
+    listEl.innerHTML = `
+        <div class="panel">
+            <h2>📚 All Saved Trips (${trips.length})</h2>
+            <p style="font-size:14px; color:#4b6352;">Click <strong>Inspect Audit</strong> on any trip to view its full fuel-price comparison and carbon-avoidance breakdown.</p>
+            ${cardsHtml}
+        </div>
+    `;
+}
+
+function selectTrip(index) {
+    selectedTripIndex = index;
+    renderHistoryPage();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function clearTripHistory() {
+    if (!confirm("Are you sure you want to delete all saved trip history from this browser?")) return;
+    localStorage.removeItem(HISTORY_STORAGE_KEY);
+    selectedTripIndex = 0;
+    renderHistoryPage();
+}
+
+function exportHistoryCSV() {
+    const trips = getTripHistory();
+    if (!trips.length) {
+        alert("No trip history available to export.");
+        return;
+    }
+    const todayRate = parseFloat(document.getElementById("todayPetrolInput").value) || 102.12;
+    const headers = [
+        "Date", "Start", "Destination", "Distance_km", "Car_Duration_mins",
+        "Car_CO2_kg", "Petrol_Rate_That_Day_INR", "Today_Petrol_Rate_INR",
+        "Petrol_Cost_That_Day_INR", "Petrol_Cost_Today_INR", "Home_EV_Cost_INR", "EV_CO2_Saved_kg"
+    ];
+    const rows = trips.map(t => {
+        const a = computeTripAudit(t, todayRate);
+        return [
+            `"${t.timestamp}"`,
+            `"${(t.startName || "").replace(/"/g, '""')}"`,
+            `"${(t.endName || "").replace(/"/g, '""')}"`,
+            a.dist.toFixed(2),
+            t.durationMins,
+            a.carCo2Kg.toFixed(2),
+            a.thatDayPetrol.toFixed(2),
+            a.todayPetrolRate.toFixed(2),
+            a.costThatDay.toFixed(2),
+            a.costToday.toFixed(2),
+            a.evHomeCost.toFixed(2),
+            Math.max(0, a.carCo2Kg - a.evCo2Kg).toFixed(2)
+        ].join(",");
+    });
+
+    const csvContent = "data:text/csv;charset=utf-8," + [headers.join(","), ...rows].join("\\n");
+    const encodedUri = encodeURI(csvContent);
+    const link = document.createElement("a");
+    link.setAttribute("href", encodedUri);
+    link.setAttribute("download", "eco_global_route_trip_history.csv");
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+}
+
+renderHistoryPage();
 </script>
 </body>
 </html>
